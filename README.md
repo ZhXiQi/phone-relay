@@ -1,6 +1,7 @@
 # Phone Relay (Raspberry Pi SIM7600 4G SMS & VoIP Gateway)
 
 基于树莓派 + SIM7600 4G 模块 + Asterisk + Linphone 的短信与实时语音通话网关，支持 **Lark / 飞书** 与 **Telegram** 双渠道自由切换。
+用于解决美版有锁IPhone，不改卡，无法写eSim卡的问题，只要有网就能以原SIM卡进行收发短信和接打电话
 
 ## 功能特性
 
