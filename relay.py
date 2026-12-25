@@ -21,6 +21,8 @@ AUDIOSOCKET_PORT = 9092
 WEB_PORT = 8088
 HISTORY_FILE = "/opt/phone-relay/history.json"
 HISTORY_LOCK = threading.Lock()
+LOC_CACHE_FILE = "/opt/phone-relay/phone_loc_cache.json"
+LOC_CACHE_LOCK = threading.Lock()
 LARK_CONFIG_FILE = "/opt/phone-relay/lark_config.json"
 LARK_CONFIG_LOCK = threading.Lock()
 _LARK_TOKEN_CACHE = {"token": "", "exp": 0.0}
@@ -170,6 +172,65 @@ def tg_send_raw(text):
         tg_api("sendMessage", {"chat_id": chat_id, "text": text}, timeout=10)
     except Exception as e:
         print("TG send error:", e, flush=True)
+
+def lookup_phone_location(number):
+    digits = re.sub(r"\D", "", str(number or ""))
+    if digits.startswith("86") and len(digits) == 13:
+        digits = digits[2:]
+    if not re.match(r"^1[3-9]\d{9}$", digits):
+        return ""
+    prefix = digits[:7]
+    with LOC_CACHE_LOCK:
+        cache = {}
+        try:
+            with open(LOC_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+        if prefix in cache:
+            return cache[prefix]
+    loc = ""
+    try:
+        out = subprocess.check_output(
+            ["curl", "-sS", "--max-time", "1.5", f"https://cx.shouji.360.cn/phonearea.php?number={digits}"],
+            timeout=2.5,
+        )
+        res = json.loads(out.decode("utf-8"))
+        if res.get("code") == 0 and isinstance(res.get("data"), dict):
+            d = res["data"]
+            prov = (d.get("province") or "").strip()
+            city = (d.get("city") or "").strip()
+            sp = (d.get("sp") or "").strip()
+            parts = []
+            if prov:
+                parts.append(prov)
+            if city and city != prov:
+                parts.append(city)
+            if sp:
+                parts.append(sp)
+            loc = " ".join(parts)
+    except Exception:
+        pass
+    if loc:
+        with LOC_CACHE_LOCK:
+            try:
+                with open(LOC_CACHE_FILE, "r", encoding="utf-8") as f:
+                    cache = json.load(f)
+            except Exception:
+                cache = {}
+            cache[prefix] = loc
+            if len(cache) > 5000:
+                cache.pop(next(iter(cache)))
+            tmp = LOC_CACHE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+            os.replace(tmp, LOC_CACHE_FILE)
+    return loc
+
+def format_num_with_loc(number):
+    num = number or "未知号码"
+    loc = lookup_phone_location(num)
+    return f"{num}（{loc}）" if loc else num
 
 def tg_send(text, urgent=False):
     ch = (load_lark_config().get("notify_channel") or "both").lower()
@@ -474,6 +535,9 @@ class ModemController:
                 try:
                     cid = re.sub(r"[^+0-9*#]", "", self.caller_num or "")
                     ext = cid if cid else "s"
+                    loc = lookup_phone_location(cid).replace(" ", "")
+                    cname = f"{cid}-{loc}" if (cid and loc) else (cid or "Unknown")
+                    subprocess.run(["asterisk", "-rx", f"dialplan set global CALLER_NAME {cname}"], timeout=2, check=False)
                     subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@ring-1001 extension answer_sim@sim7600-in"])
                 except Exception as e:
                     print("Ring originate err:", e, flush=True)
@@ -491,7 +555,7 @@ class ModemController:
             return
         self.call_notified = True
         num = self.caller_num or "未知号码"
-        tg_send(f"📞 来电：{num}\n正在你的 SIP 客户端（Linphone）响铃，请接听。", urgent=bool(load_lark_config().get("lark_urgent_call", True)))
+        tg_send(f"📞 来电：{format_num_with_loc(num)}\n正在你的 SIP 客户端（Linphone）响铃，请接听。", urgent=bool(load_lark_config().get("lark_urgent_call", True)))
         threading.Thread(target=self._ring_retry_loop, daemon=True).start()
 
     def _handle_call_end(self):
@@ -501,7 +565,7 @@ class ModemController:
         self.pcm_stop_event.set()
         if prev == "ringing":
             add_history("call_missed", num, "未接来电")
-            tg_send(f"📵 未接来电：{num}")
+            tg_send(f"📵 未接来电：{format_num_with_loc(num)}")
             try:
                 subprocess.Popen(["asterisk", "-rx", "channel request hangup all"])
             except Exception:
@@ -509,7 +573,7 @@ class ModemController:
         elif prev == "active":
             dur = int(time.time() - self.call_start_ts) if self.call_start_ts else 0
             add_history("call_done", num, "通话结束", duration=dur)
-            tg_send(f"📞 通话结束：{num}（时长 {dur} 秒）")
+            tg_send(f"📞 通话结束：{format_num_with_loc(num)}（时长 {dur} 秒）")
         self.caller_num = ""
         self.call_start_ts = 0.0
 
@@ -561,18 +625,18 @@ class ModemController:
                 full_text = "".join(self.sms_parts[key].get(k, "") for k in range(1, total + 1))
                 del self.sms_parts[key]
                 add_history("sms_in", sender, full_text)
-                tg_send(f"📩 短信 {sender}\n{full_text}\n{ts}\n\n回复：/sms {sender} 内容")
+                tg_send(f"📩 短信 {format_num_with_loc(sender)}\n{full_text}\n{ts}\n\n回复：/sms {sender} 内容")
             else:
                 def flush_partial(k=key, s=sender, t=ts):
                     if k in self.sms_parts:
                         part_text = "".join(self.sms_parts[k].get(x, "") for x in sorted(self.sms_parts[k]))
                         del self.sms_parts[k]
                         add_history("sms_in", s, part_text)
-                        tg_send(f"📩 短信 {s}\n{part_text}\n{t}\n\n回复：/sms {s} 内容")
+                        tg_send(f"📩 短信 {format_num_with_loc(s)}\n{part_text}\n{t}\n\n回复：/sms {s} 内容")
                 threading.Timer(6.0, flush_partial).start()
         else:
             add_history("sms_in", sender, text)
-            tg_send(f"📩 短信 {sender}\n{text}\n{ts}\n\n回复：/sms {sender} 内容")
+            tg_send(f"📩 短信 {format_num_with_loc(sender)}\n{text}\n{ts}\n\n回复：/sms {sender} 内容")
 
 def audiosocket_bridge(conn, modem: ModemController):
     try:
