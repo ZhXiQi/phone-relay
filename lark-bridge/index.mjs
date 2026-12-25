@@ -107,6 +107,46 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         return;
       }
 
+      const spamMatch = text.match(/^\/spam\s+(on|off)$/i);
+      if (spamMatch) {
+        const enabled = spamMatch[1].toLowerCase() === 'on';
+        const r = await relayFetch('/api/spam', {
+          method: 'POST',
+          body: JSON.stringify({ enabled }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ 骚扰电话拦截已${enabled ? '开启' : '关闭'}` : `❌ 设置失败：${r.error}`);
+        return;
+      }
+
+      const blkMatch = text.match(/^\/block\s+(\+?[\d*#(). -]{2,32})$/i);
+      if (blkMatch) {
+        const number = blkMatch[1].replace(/[ ().-]/g, '');
+        const r = await relayFetch('/api/spam', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'add', number }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `🛡️ 已加入拦截黑名单：${number}` : `❌ 操作失败：${r.error}`);
+        return;
+      }
+
+      const ublkMatch = text.match(/^\/unblock\s+(\+?[\d*#(). -]{2,32})$/i);
+      if (ublkMatch) {
+        const number = ublkMatch[1].replace(/[ ().-]/g, '');
+        const r = await relayFetch('/api/spam', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'remove', number }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ 已移出黑名单：${number}` : `❌ 操作失败：${r.error}`);
+        return;
+      }
+
+      if (/^\/blocklist$/i.test(text)) {
+        const d = await relayFetch('/api/status');
+        const bl = d.blocked_numbers || [];
+        await replyText(msg.message_id, msg.chat_id, '🛡️ 当前黑名单：\n' + (bl.length ? bl.join('\n') : '（空）'));
+        return;
+      }
+
       if (/^\/(start|help)$/i.test(text)) {
         await replyText(
           msg.message_id,
@@ -120,6 +160,10 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
             '/channel telegram|lark|both — 切换通知渠道',
             '/urgent on|off — 开启或关闭来电加急',
             '/retry <1-10> — 设置来电重试振铃间隔（秒，最长 10s）',
+            '/spam on|off — 开启或关闭骚扰电话拦截',
+            '/block <号码或前缀> — 加入拦截黑名单',
+            '/unblock <号码或前缀> — 移出黑名单',
+            '/blocklist — 查看黑名单列表',
           ].join('\n')
         );
         return;
@@ -131,7 +175,7 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         await replyText(
           msg.message_id,
           msg.chat_id,
-          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 2} 秒`
+          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 2} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
         );
         return;
       }

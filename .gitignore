@@ -3,6 +3,7 @@ config.json
 lark_config.json
 history.json
 phone_loc_cache.json
+spam_cache.json
 .env
 *.bak
 *.pyc

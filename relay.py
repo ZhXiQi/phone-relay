@@ -23,6 +23,8 @@ HISTORY_FILE = "/opt/phone-relay/history.json"
 HISTORY_LOCK = threading.Lock()
 LOC_CACHE_FILE = "/opt/phone-relay/phone_loc_cache.json"
 LOC_CACHE_LOCK = threading.Lock()
+SPAM_CACHE_FILE = "/opt/phone-relay/spam_cache.json"
+SPAM_CACHE_LOCK = threading.Lock()
 LARK_CONFIG_FILE = "/opt/phone-relay/lark_config.json"
 LARK_CONFIG_LOCK = threading.Lock()
 _LARK_TOKEN_CACHE = {"token": "", "exp": 0.0}
@@ -84,6 +86,12 @@ def load_lark_config():
             "lark_open_id": "",
             "lark_urgent_call": True,
             "ring_retry_sec": 2,
+            "spam_block_enabled": True,
+            "block_unknown": False,
+            "spam_online_check": True,
+            "blocked_numbers": [],
+            "whitelist_numbers": [],
+            "spam_keywords": ["骚扰", "诈骗", "广告", "推销", "中介", "催收", "贷款", "响一声"],
         }
 
 def save_lark_config(cfg):
@@ -231,6 +239,90 @@ def format_num_with_loc(number):
     num = number or "未知号码"
     loc = lookup_phone_location(num)
     return f"{num}（{loc}）" if loc else num
+
+def _norm_num(number):
+    raw = re.sub(r"[ ().-]", "", str(number or "").strip())
+    digits = re.sub(r"\D", "", raw)
+    if digits.startswith("86") and len(digits) == 13:
+        digits = digits[2:]
+    return raw, digits
+
+def lookup_online_spam(digits, keywords):
+    if not digits or len(digits) < 7:
+        return ""
+    now = time.time()
+    with SPAM_CACHE_LOCK:
+        cache = {}
+        try:
+            with open(SPAM_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+        ent = cache.get(digits)
+        if isinstance(ent, dict) and now - ent.get("ts", 0) < 86400 * 7:
+            return ent.get("tag", "")
+    tag = ""
+    try:
+        out = subprocess.check_output(
+            ["curl", "-sS", "-L", "--max-time", "1.5", "-A", "Mozilla/5.0", f"https://www.so.com/s?q={digits}"],
+            timeout=2.5,
+        )
+        html = out.decode("utf-8", errors="ignore")
+        m = re.search(r"被\s*\d+\s*位[^<]{0,20}标记为\s*([^\s<\"'，。；]+)", html)
+        if not m:
+            m = re.search(r"疑似\s*(骚扰电话|诈骗电话|广告推销|房产中介|催收电话|贷款推销|响一声)", html)
+        if m:
+            cand = m.group(1).strip()
+            for kw in keywords:
+                if kw and kw in cand:
+                    tag = cand
+                    break
+    except Exception:
+        pass
+    with SPAM_CACHE_LOCK:
+        try:
+            with open(SPAM_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+        cache[digits] = {"tag": tag, "ts": now}
+        if len(cache) > 5000:
+            cache.pop(next(iter(cache)))
+        tmp = SPAM_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, SPAM_CACHE_FILE)
+    return tag
+
+def check_spam_block(number):
+    cfg = load_lark_config()
+    if not cfg.get("spam_block_enabled", True):
+        return False, ""
+    raw, digits = _norm_num(number)
+    if not digits:
+        if cfg.get("block_unknown", False):
+            return True, "未知/隐藏号码"
+        return False, ""
+    for w in cfg.get("whitelist_numbers") or []:
+        wr, wd = _norm_num(w)
+        if wd and (digits == wd or raw == wr):
+            return False, ""
+    for b in cfg.get("blocked_numbers") or []:
+        br, bd = _norm_num(b)
+        if not br:
+            continue
+        if len(bd) >= 7:
+            if digits == bd or raw == br:
+                return True, f"黑名单({b})"
+        else:
+            if (bd and digits.startswith(bd)) or raw.startswith(br):
+                return True, f"黑名单前缀({b})"
+    if cfg.get("spam_online_check", True):
+        kws = cfg.get("spam_keywords") or ["骚扰", "诈骗", "广告", "推销", "中介", "催收", "贷款", "响一声"]
+        tag = lookup_online_spam(digits, kws)
+        if tag:
+            return True, f"在线标记({tag})"
+    return False, ""
 
 def tg_send(text, urgent=False):
     ch = (load_lark_config().get("notify_channel") or "both").lower()
@@ -555,6 +647,14 @@ class ModemController:
             return
         self.call_notified = True
         num = self.caller_num or "未知号码"
+        blocked, reason = check_spam_block(self.caller_num)
+        if blocked:
+            self.call_state = "idle"
+            self.send_at("AT+CHUP")
+            add_history("call_blocked", num, f"已拦截: {reason}")
+            tg_send(f"🛡️ 已拦截骚扰来电：{format_num_with_loc(num)}\n原因：{reason}", urgent=False)
+            self.caller_num = ""
+            return
         tg_send(f"📞 来电：{format_num_with_loc(num)}\n正在你的 SIP 客户端（Linphone）响铃，请接听。", urgent=bool(load_lark_config().get("lark_urgent_call", True)))
         threading.Thread(target=self._ring_retry_loop, daemon=True).start()
 
@@ -777,6 +877,39 @@ def run_telegram_loop(modem: ModemController):
                     save_lark_config(cfg)
                     tg_send_raw(f"✅ 来电重试振铃间隔已设为：{sec:g} 秒")
                     continue
+                spam_m = re.match(r"^/spam\s+(on|off)$", text, re.I)
+                if spam_m:
+                    val = spam_m.group(1).lower() == "on"
+                    cfg = load_lark_config()
+                    cfg["spam_block_enabled"] = val
+                    save_lark_config(cfg)
+                    tg_send_raw(f"✅ 骚扰电话拦截已{'开启' if val else '关闭'}")
+                    continue
+                blk_m = re.match(r"^/block\s+(\+?[\d*#(). -]{2,32})$", text, re.I)
+                if blk_m:
+                    item = re.sub(r"[ ().-]", "", blk_m.group(1))
+                    cfg = load_lark_config()
+                    bl = list(cfg.get("blocked_numbers") or [])
+                    if item not in bl:
+                        bl.append(item)
+                        cfg["blocked_numbers"] = bl
+                        save_lark_config(cfg)
+                    tg_send_raw(f"🛡️ 已加入拦截黑名单：{item}")
+                    continue
+                ublk_m = re.match(r"^/unblock\s+(\+?[\d*#(). -]{2,32})$", text, re.I)
+                if ublk_m:
+                    item = re.sub(r"[ ().-]", "", ublk_m.group(1))
+                    cfg = load_lark_config()
+                    bl = [x for x in (cfg.get("blocked_numbers") or []) if x != item]
+                    cfg["blocked_numbers"] = bl
+                    save_lark_config(cfg)
+                    tg_send_raw(f"✅ 已移出黑名单：{item}")
+                    continue
+                if re.match(r"^/blocklist$", text, re.I):
+                    cfg = load_lark_config()
+                    bl = cfg.get("blocked_numbers") or []
+                    tg_send_raw("🛡️ 当前黑名单：\n" + ("\n".join(bl) if bl else "（空）"))
+                    continue
                 ch_m = re.match(r"^/channel\s+(telegram|lark|both)$", text, re.I)
                 if ch_m:
                     new_ch = ch_m.group(1).lower()
@@ -876,6 +1009,9 @@ WEB_HTML = """<!doctype html>
       <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);cursor:pointer;">
         <input type="checkbox" id="urgentChk" onchange="setUrgent()" style="width:auto;margin:0;"> 来电加急
       </label>
+      <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);cursor:pointer;">
+        <input type="checkbox" id="spamChk" onchange="setSpam()" style="width:auto;margin:0;"> 骚扰拦截
+      </label>
       <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);">
         重试(s)
         <input type="number" id="retrySec" min="1" max="10" step="1" onchange="setRetry()" style="width:56px;margin:0;padding:4px 6px;background:#334155;color:#f1f5f9;border:1px solid #475569;border-radius:8px;font-size:13px;">
@@ -924,14 +1060,15 @@ async function loadStatus(){
   document.getElementById('call').textContent = map[d.call_state] || d.call_state;
   if(d.notify_channel) document.getElementById('channelSel').value = d.notify_channel;
   document.getElementById('urgentChk').checked = d.lark_urgent_call !== false;
+  document.getElementById('spamChk').checked = d.spam_block_enabled !== false;
   if(d.ring_retry_sec != null) document.getElementById('retrySec').value = d.ring_retry_sec;
   const h = document.getElementById('hist');
   if(!d.history || !d.history.length){ h.innerHTML='<div style="color:var(--muted);font-size:13px;">暂无记录</div>'; return; }
-  const labels = {sms_in:['收到短信','b-in'], sms_out:['发出短信','b-out'], call_missed:['未接来电','b-miss'], call_done:['通话结束','b-out']};
+  const labels = {sms_in:['收到短信','b-in'], sms_out:['发出短信','b-out'], call_missed:['未接来电','b-miss'], call_done:['通话结束','b-out'], call_blocked:['已拦截','b-miss']};
   h.innerHTML = d.history.map(x=>{
     const [lb,cls] = labels[x.kind] || [x.kind,''];
     const dur = x.duration!=null ? ` (${x.duration}秒)` : '';
-    return `<div class="item"><div><span class="badge ${cls}">${lb}</span><b>${x.number}</b> <span style="color:var(--muted);font-size:12px;">${x.ts}${dur}</span><div class="msg">${(x.text||'').replace(/</g,'&lt;')}</div></div><button class="sec" onclick="document.getElementById('smsNum').value='${x.number}';document.getElementById('callNum').value='${x.number}';">填入</button></div>`;
+    return `<div class="item"><div><span class="badge ${cls}">${lb}</span><b>${x.number}</b> <span style="color:var(--muted);font-size:12px;">${x.ts}${dur}</span><div class="msg">${(x.text||'').replace(/</g,'&lt;')}</div></div><div style="display:flex;gap:6px;"><button class="sec" onclick="document.getElementById('smsNum').value='${x.number}';document.getElementById('callNum').value='${x.number}';">填入</button><button class="sec" onclick="blockNum('${x.number}')">拉黑</button></div></div>`;
   }).join('');
 }
 async function sendSms(){
@@ -972,6 +1109,18 @@ async function setRetry(){
   const d = await r.json();
   toast(d.ok ? ('重试间隔已设为 ' + d.ring_retry_sec + ' 秒') : ('设置失败: ' + d.error));
 }
+async function setSpam(){
+  const enabled = document.getElementById('spamChk').checked;
+  const r = await fetch('/api/spam',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
+  const d = await r.json();
+  toast(d.ok ? ('骚扰拦截已' + (enabled ? '开启' : '关闭')) : ('设置失败: ' + d.error));
+}
+async function blockNum(number){
+  if(!number || number==='未知号码') return toast('无效号码');
+  const r = await fetch('/api/spam',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',number})});
+  const d = await r.json();
+  toast(d.ok ? ('已拉黑 ' + number) : ('操作失败: ' + d.error));
+}
 async function hangupCall(){
   const r = await fetch('/api/hangup',{method:'POST'}); const d = await r.json();
   toast(d.ok ? '已发送挂断指令' : '挂断失败');
@@ -1007,6 +1156,8 @@ def get_status_snapshot(modem: ModemController):
         "notify_channel": (load_lark_config().get("notify_channel") or "both").lower(),
         "lark_urgent_call": bool(load_lark_config().get("lark_urgent_call", True)),
         "ring_retry_sec": max(1.0, min(10.0, float(load_lark_config().get("ring_retry_sec", 2)))),
+        "spam_block_enabled": bool(load_lark_config().get("spam_block_enabled", True)),
+        "blocked_numbers": list(load_lark_config().get("blocked_numbers") or []),
         "history": load_history(),
     }
 
@@ -1089,6 +1240,21 @@ def start_web_server(modem: ModemController):
                 cfg["ring_retry_sec"] = sec
                 save_lark_config(cfg)
                 self._json(200, {"ok": True, "ring_retry_sec": sec})
+            elif self.path == "/api/spam":
+                cfg = load_lark_config()
+                if "enabled" in data:
+                    cfg["spam_block_enabled"] = bool(data["enabled"])
+                action = str(data.get("action", "")).lower()
+                num = re.sub(r"[ ().-]", "", str(data.get("number", "")).strip())
+                bl = list(cfg.get("blocked_numbers") or [])
+                if action == "add" and num:
+                    if num not in bl:
+                        bl.append(num)
+                    cfg["blocked_numbers"] = bl
+                elif action == "remove" and num:
+                    cfg["blocked_numbers"] = [x for x in bl if x != num]
+                save_lark_config(cfg)
+                self._json(200, {"ok": True, "spam_block_enabled": bool(cfg.get("spam_block_enabled", True)), "blocked_numbers": cfg.get("blocked_numbers") or []})
             elif self.path == "/api/lark_auth":
                 oid = str(data.get("open_id", "")).strip()
                 if not oid:
