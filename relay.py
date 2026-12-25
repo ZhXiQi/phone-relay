@@ -453,7 +453,7 @@ class ModemController:
     def _has_active_pjsip_1001(self):
         try:
             out = subprocess.check_output(["asterisk", "-rx", "core show channels concise"], text=True, stderr=subprocess.STDOUT, timeout=3)
-            return ("PJSIP/1001" in out) or ("Local/s@ring-1001" in out)
+            return ("PJSIP/1001" in out) or ("@ring-1001" in out)
         except Exception:
             return False
 
@@ -472,7 +472,9 @@ class ModemController:
                     time.sleep(0.2)
                 last_contact = cur_contact
                 try:
-                    subprocess.Popen(["asterisk", "-rx", "channel originate Local/s@ring-1001 extension answer_sim@sim7600-in"])
+                    cid = re.sub(r"[^+0-9*#]", "", self.caller_num or "")
+                    ext = cid if cid else "s"
+                    subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@ring-1001 extension answer_sim@sim7600-in"])
                 except Exception as e:
                     print("Ring originate err:", e, flush=True)
             elif not cur_contact:
