@@ -1,0 +1,16 @@
+{
+  "notify_channel": "lark",
+  "telegram_bot_token": "",
+  "telegram_allowed_chat_id": 0,
+  "lark_domain": "https://open.larksuite.com",
+  "lark_app_id": "cli_xxxxxxxxxxxxxxxx",
+  "lark_app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "lark_open_id": "",
+  "lark_urgent_call": true,
+  "ring_retry_sec": 2,
+  "at_port": "/dev/ttyUSB2",
+  "pcm_port": "/dev/ttyUSB4",
+  "audiosocket_host": "127.0.0.1",
+  "audiosocket_port": 9092,
+  "web_port": 8088
+}

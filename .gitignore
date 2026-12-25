@@ -1,0 +1,10 @@
+# Ignore runtime configs, secrets, history, and dependencies
+config.json
+lark_config.json
+history.json
+.env
+*.bak
+*.pyc
+__pycache__/
+node_modules/
+lark-bridge/node_modules/

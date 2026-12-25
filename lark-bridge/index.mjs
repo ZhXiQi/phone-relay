@@ -1,0 +1,188 @@
+import * as Lark from '@larksuiteoapi/node-sdk';
+
+const APP_ID = process.env.LARK_APP_ID;
+const APP_SECRET = process.env.LARK_APP_SECRET;
+const RELAY_BASE = process.env.RELAY_BASE || 'http://127.0.0.1:8088';
+
+if (!APP_ID || !APP_SECRET) {
+  console.error('Missing LARK_APP_ID or LARK_APP_SECRET environment variables.');
+  process.exit(1);
+}
+
+const DOMAIN = process.env.LARK_DOMAIN === 'feishu' ? Lark.Domain.Feishu : Lark.Domain.Lark;
+
+const client = new Lark.Client({
+  appId: APP_ID,
+  appSecret: APP_SECRET,
+  domain: DOMAIN,
+});
+
+const seenMsgIds = new Set();
+
+async function relayFetch(path, options = {}) {
+  const res = await fetch(`${RELAY_BASE}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  });
+  return res.json();
+}
+
+async function replyText(messageId, chatId, text) {
+  try {
+    if (messageId) {
+      await client.im.message.reply({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify({ text }), msg_type: 'text' },
+      });
+    } else if (chatId) {
+      await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: chatId, content: JSON.stringify({ text }), msg_type: 'text' },
+      });
+    }
+  } catch (err) {
+    console.error('Lark reply error:', err?.message || err);
+  }
+}
+
+const eventDispatcher = new Lark.EventDispatcher({}).register({
+  'im.message.receive_v1': async (data) => {
+    const msg = data?.message;
+    const senderId = data?.sender?.sender_id?.open_id;
+    if (!msg?.message_id || !senderId) return;
+    if (seenMsgIds.has(msg.message_id)) return;
+    seenMsgIds.add(msg.message_id);
+    if (seenMsgIds.size > 1000) seenMsgIds.delete(seenMsgIds.values().next().value);
+
+    if (msg.message_type !== 'text') return;
+    let text = '';
+    try {
+      text = JSON.parse(msg.content || '{}').text || '';
+    } catch {
+      return;
+    }
+    text = text.replace(/@_user_\d+\s*/g, '').trim();
+    if (!text) return;
+
+    try {
+      const auth = await relayFetch('/api/lark_auth', {
+        method: 'POST',
+        body: JSON.stringify({ open_id: senderId }),
+      });
+      if (!auth.allowed) {
+        console.warn('Unauthorized Lark open_id:', senderId);
+        return;
+      }
+
+      const chMatch = text.match(/^\/channel\s+(telegram|lark|both)$/i);
+      if (chMatch) {
+        const ch = chMatch[1].toLowerCase();
+        const r = await relayFetch('/api/channel', {
+          method: 'POST',
+          body: JSON.stringify({ channel: ch }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ 通知渠道已切换为：${ch}` : `❌ 切换失败：${r.error}`);
+        return;
+      }
+
+      const urgMatch = text.match(/^\/urgent\s+(on|off)$/i);
+      if (urgMatch) {
+        const urgent = urgMatch[1].toLowerCase() === 'on';
+        const r = await relayFetch('/api/urgent', {
+          method: 'POST',
+          body: JSON.stringify({ urgent }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ Lark 来电加急已${urgent ? '开启' : '关闭'}` : `❌ 设置失败：${r.error}`);
+        return;
+      }
+
+      const retMatch = text.match(/^\/retry\s+(\d+(?:\.\d+)?)$/i);
+      if (retMatch) {
+        const seconds = Math.max(1, Math.min(10, Number(retMatch[1])));
+        const r = await relayFetch('/api/ring_retry', {
+          method: 'POST',
+          body: JSON.stringify({ seconds }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ 来电重试振铃间隔已设为：${r.ring_retry_sec} 秒` : `❌ 设置失败：${r.error}`);
+        return;
+      }
+
+      if (/^\/(start|help)$/i.test(text)) {
+        await replyText(
+          msg.message_id,
+          msg.chat_id,
+          [
+            `📱 树莓派 4G 电话/短信助手（当前渠道: ${auth.channel || 'lark'}）：`,
+            '/sms +号码 内容 — 发送短信',
+            '/call +号码 — 呼叫（先振铃你的 Linphone，接起后拨出）',
+            '/hangup — 挂断/拒接当前通话',
+            '/status — 查看信号、运营商与 SIP 状态',
+            '/channel telegram|lark|both — 切换通知渠道',
+            '/urgent on|off — 开启或关闭来电加急',
+            '/retry <1-10> — 设置来电重试振铃间隔（秒，最长 10s）',
+          ].join('\n')
+        );
+        return;
+      }
+
+      if (/^\/status$/i.test(text)) {
+        const d = await relayFetch('/api/status');
+        const map = { idle: '空闲', ringing: '振铃中...', active: '通话中' };
+        await replyText(
+          msg.message_id,
+          msg.chat_id,
+          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 2} 秒`
+        );
+        return;
+      }
+
+      if (auth.channel === 'telegram') {
+        await replyText(msg.message_id, msg.chat_id, 'ℹ️ 当前模式为 telegram（发送 /channel lark 或 /channel both 可启用 Lark 控制）');
+        return;
+      }
+
+      const smsMatch = text.match(/^\/sms\s+(\+?[\d*#(). -]{3,})\s+([\s\S]+)$/i);
+      if (smsMatch) {
+        const num = smsMatch[1].replace(/[ ().-]/g, '');
+        const content = smsMatch[2].trim();
+        await replyText(msg.message_id, msg.chat_id, `⏳ 正在发送短信至 ${num}...`);
+        const r = await relayFetch('/api/sms', {
+          method: 'POST',
+          body: JSON.stringify({ number: num, text: content }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ 短信已发送至 ${num}` : `❌ 发送失败：${r.error || '未知错误'}`);
+        return;
+      }
+
+      const callMatch = text.match(/^\/call\s+(\+?[\d*#(). -]{3,})$/i);
+      if (callMatch) {
+        const num = callMatch[1].replace(/[ ().-]/g, '');
+        const r = await relayFetch('/api/call', {
+          method: 'POST',
+          body: JSON.stringify({ number: num }),
+        });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `📞 正在振铃你的 Linphone，接起后将拨打 ${num}...` : `❌ 呼叫失败：${r.error || '未知错误'}`);
+        return;
+      }
+
+      if (/^\/hangup$/i.test(text)) {
+        const r = await relayFetch('/api/hangup', { method: 'POST', body: '{}' });
+        await replyText(msg.message_id, msg.chat_id, r.ok ? '📵 已发送挂断指令' : `❌ 挂断失败：${r.error || '未知错误'}`);
+        return;
+      }
+    } catch (err) {
+      console.error('Command error:', err);
+      await replyText(msg.message_id, msg.chat_id, `⚠️ 执行出错：${err?.message || err}`);
+    }
+  },
+});
+
+const wsClient = new Lark.WSClient({
+  appId: APP_ID,
+  appSecret: APP_SECRET,
+  domain: DOMAIN,
+  loggerLevel: Lark.LoggerLevel.info,
+});
+
+wsClient.start({ eventDispatcher });
+console.log('Phone Relay Lark WSClient started.');
