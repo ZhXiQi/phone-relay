@@ -87,6 +87,8 @@ def load_lark_config():
             pass
         return {
             "notify_channel": "both",
+            "sip_mode": "local",
+            "vps_trunk_name": "vps-trunk",
             "lark_domain": "https://open.larksuite.com",
             "lark_app_id": "",
             "lark_app_secret": "",
@@ -100,6 +102,18 @@ def load_lark_config():
             "whitelist_numbers": [],
             "spam_keywords": ["骚扰", "诈骗", "广告", "推销", "中介", "催收", "贷款", "响一声"],
         }
+
+def get_sip_mode(cfg=None):
+    if cfg is None:
+        cfg = load_lark_config()
+    mode = str(cfg.get("sip_mode") or "local").strip().lower()
+    return mode if mode in ("local", "vps", "both") else "local"
+
+def get_vps_trunk_name(cfg=None):
+    if cfg is None:
+        cfg = load_lark_config()
+    name = re.sub(r"[^a-zA-Z0-9_-]", "", str(cfg.get("vps_trunk_name") or "vps-trunk"))
+    return name or "vps-trunk"
 
 def save_lark_config(cfg):
     with LARK_CONFIG_LOCK:
@@ -658,9 +672,44 @@ class ModemController:
             state["available"] = state["status"].lower() != "unavail"
         return state
 
+    def _get_vps_trunk_state(self):
+        trunk = get_vps_trunk_name()
+        state = {"trunk": trunk, "configured": False, "registered": False, "available": False, "status": "unconfigured"}
+        try:
+            ep_out = subprocess.check_output(
+                ["asterisk", "-rx", f"pjsip show endpoint {trunk}"],
+                text=True, stderr=subprocess.STDOUT, timeout=2.5,
+            )
+            if "Unable to find object" in ep_out or not ep_out.strip():
+                return state
+            state["configured"] = True
+            contact_avail = ("Avail" in ep_out) or ("Not in use" in ep_out)
+            if "Unavail" in ep_out and "Avail" not in ep_out.replace("Unavail", ""):
+                contact_avail = False
+        except Exception:
+            return state
+        try:
+            reg_out = subprocess.check_output(
+                ["asterisk", "-rx", "pjsip show registrations"],
+                text=True, stderr=subprocess.STDOUT, timeout=2.5,
+            )
+            for line in reg_out.splitlines():
+                if trunk in line and "Registered" in line:
+                    state["registered"] = True
+                    break
+        except Exception:
+            pass
+        state["available"] = state["configured"] and (state["registered"] or contact_avail)
+        if state["available"]:
+            state["status"] = "online"
+        elif state["configured"]:
+            state["status"] = "offline"
+        return state
+
     def _get_ring_channels(self):
         chans = []
         is_ringing_or_up = False
+        trunk = get_vps_trunk_name()
         try:
             out = subprocess.check_output(["asterisk", "-rx", "core show channels concise"], text=True, stderr=subprocess.STDOUT, timeout=2.5)
             for line in out.splitlines():
@@ -668,9 +717,16 @@ class ModemController:
                     continue
                 fields = line.split("!")
                 ch = fields[0]
-                if "PJSIP/1001" in ch or "@ring-1001" in ch:
+                is_target = (
+                    "PJSIP/1001" in ch
+                    or f"PJSIP/{trunk}" in ch
+                    or "@ring-1001" in ch
+                    or "@ring-vps" in ch
+                    or "@ring-both" in ch
+                )
+                if is_target:
                     chans.append(ch)
-                    if "PJSIP/1001" in ch and len(fields) > 4 and fields[4] in ("Ringing", "Up"):
+                    if ("PJSIP/1001" in ch or f"PJSIP/{trunk}" in ch) and len(fields) > 4 and fields[4] in ("Ringing", "Up"):
                         is_ringing_or_up = True
         except Exception:
             pass
@@ -691,13 +747,57 @@ class ModemController:
                 break
             time.sleep(0.1)
 
-    def _originate_ring(self, loc=""):
+    def _originate_ring(self, loc="", context="ring-1001"):
         cid = re.sub(r"[^+0-9*#]", "", self.caller_num or "")
         ext = cid if cid else "s"
         loc_compact = (loc or "").replace(" ", "")
         cname = f"{cid}-{loc_compact}" if (cid and loc_compact) else (cid or "Unknown")
         subprocess.run(["asterisk", "-rx", f"dialplan set global CALLER_NAME {cname}"], timeout=2, check=False)
-        subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@ring-1001 extension answer_sim@sim7600-in"])
+        subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@{context} extension answer_sim@sim7600-in"])
+
+    def originate_callback(self, number):
+        num = re.sub(r"[^*#0-9+]", "", str(number or ""))
+        if not num:
+            return False, "号码为空", ""
+        mode = get_sip_mode()
+        if mode == "vps":
+            subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{num}@callback-vps extension {num}@from-sip"])
+            return True, "", "VPS PushKit（iOS 原生来电）"
+        if mode == "both":
+            vps_st = self._get_vps_trunk_state()
+            if vps_st["available"]:
+                subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{num}@callback-both extension {num}@from-sip"])
+                return True, "", "本地 Linphone + VPS PushKit"
+        subprocess.Popen(["asterisk", "-rx", f"channel originate PJSIP/1001 extension {num}@from-sip"])
+        return True, "", "Linphone"
+
+    def _ring_vps_loop(self, cached_loc="", mode="vps"):
+        context = "ring-both" if mode == "both" else "ring-vps"
+        originated_once = False
+        while self.call_state == "ringing":
+            chans, _ = self._get_ring_channels()
+            if chans:
+                # Do NOT prematurely interrupt PushKit wakeup / CallKit ringing window
+                time.sleep(1.0)
+                continue
+            vps_st = self._get_vps_trunk_state()
+            if vps_st["available"] or mode == "both":
+                if originated_once:
+                    # Wait calmly before any fallback re-originate to avoid duplicate PushKit alerts
+                    for _ in range(6):
+                        if self.call_state != "ringing":
+                            return
+                        time.sleep(0.5)
+                if self.call_state != "ringing":
+                    return
+                originated_once = True
+                try:
+                    self._originate_ring(cached_loc, context=context)
+                except Exception as e:
+                    print(f"VPS ring originate err ({context}):", e, flush=True)
+                time.sleep(1.5)
+            else:
+                time.sleep(2.0)
 
     def _ring_retry_loop(self, cached_loc=""):
         last_sig = None
@@ -819,13 +919,34 @@ class ModemController:
 
         # 3. Start SIP ringing AND send IM urgent notification in parallel!
         loc = loc_holder[0]
-        threading.Thread(target=self._ring_retry_loop, args=(loc,), daemon=True).start()
-
-        sip_st = self._get_sip_contact_state()
-        if sip_st["available"]:
-            hint = "正在你的 SIP 客户端（Linphone）响铃，请接听。"
+        sip_mode = get_sip_mode(cfg)
+        if sip_mode == "vps":
+            vps_st = self._get_vps_trunk_state()
+            threading.Thread(target=self._ring_vps_loop, args=(loc, "vps"), daemon=True).start()
+            if vps_st["available"]:
+                hint = "已通过 VPS PushKit 推送至 iOS 原生来电（CallKit），请接听。"
+            else:
+                hint = "⚠️ VPS 中继当前离线，无法触发 PushKit 推送，请检查 VPS 隧道或发送 /sipmode local 切回本地 Linphone。"
+        elif sip_mode == "both":
+            vps_st = self._get_vps_trunk_state()
+            if vps_st["available"]:
+                threading.Thread(target=self._ring_vps_loop, args=(loc, "both"), daemon=True).start()
+                hint = "已同时触发 VPS PushKit（iOS 原生来电）与本地 Linphone 振铃，请接听。"
+            else:
+                threading.Thread(target=self._ring_retry_loop, args=(loc,), daemon=True).start()
+                sip_st = self._get_sip_contact_state()
+                if sip_st["available"]:
+                    hint = "⚠️ VPS 中继离线，已自动回退至本地 Linphone 响铃，请接听。"
+                else:
+                    hint = "⚠️ VPS 中继离线且本地 Linphone 冻结，请立即打开 Linphone 接听（打开后 1 秒内自动响铃）。"
         else:
-            hint = "⚠️ Linphone 当前离线/后台冻结，请立即打开 Linphone 接听（打开后 1 秒内自动响铃）。"
+            threading.Thread(target=self._ring_retry_loop, args=(loc,), daemon=True).start()
+            sip_st = self._get_sip_contact_state()
+            if sip_st["available"]:
+                hint = "正在你的 SIP 客户端（Linphone）响铃，请接听。"
+            else:
+                hint = "⚠️ Linphone 当前离线/后台冻结，请立即打开 Linphone 接听（打开后 1 秒内自动响铃）。"
+
         urgent = bool(cfg.get("lark_urgent_call", True))
         threading.Thread(
             target=tg_send,
@@ -1094,22 +1215,39 @@ def run_telegram_loop(modem: ModemController):
                     save_lark_config(cfg)
                     tg_send_raw(f"✅ 通知渠道已切换为：{new_ch}")
                     continue
+                sm_m = re.match(r"^/sipmode\s+(local|vps|both)$", text, re.I)
+                if sm_m:
+                    new_sm = sm_m.group(1).lower()
+                    cfg = load_lark_config()
+                    cfg["sip_mode"] = new_sm
+                    save_lark_config(cfg)
+                    sm_label = {"local": "本地直连 (Linphone)", "vps": "VPS PushKit (CallKit)", "both": "双路同振 (本地+VPS)"}[new_sm]
+                    tg_send_raw(f"✅ SIP 接听模式已切换为：{new_sm}（{sm_label}）")
+                    continue
                 ch_now = (load_lark_config().get("notify_channel") or "both").lower()
+                sm_now = get_sip_mode()
                 if re.match(r"^/(start|help)", text, re.I):
                     tg_send_raw(
-                        f"📱 树莓派 4G 电话/短信助手已就绪（当前渠道: {ch_now}）：\n"
+                        f"📱 树莓派 4G 电话/短信助手已就绪（渠道: {ch_now} | SIP 模式: {sm_now}）：\n"
                         "/sms +号码 内容 — 发送短信\n"
-                        "/call +号码 — 呼叫（先振铃你的 Linphone，接起后拨出）\n"
+                        "/call +号码 — 呼叫（先振铃你的 SIP 客户端，接起后拨出）\n"
                         "/hangup — 挂断/拒接当前通话\n"
-                        "/status — 查看信号、运营商与 SIP 状态\n"
-                        "/channel telegram|lark|both — 切换通知渠道"
+                        "/status — 查看信号、运营商与 SIP/VPS 状态\n"
+                        "/channel telegram|lark|both — 切换通知渠道\n"
+                        "/sipmode local|vps|both — 切换接听路由（本地 Linphone / VPS PushKit / 双路同振）"
                     )
                 elif text.lower().startswith("/status"):
                     csq = "\n".join(modem.send_at("AT+CSQ")["lines"])
                     cops = "\n".join(modem.send_at("AT+COPS?")["lines"])
                     sip = subprocess.check_output(["asterisk", "-rx", "pjsip show endpoint 1001"], text=True, stderr=subprocess.STDOUT)
                     sip_line = [l for l in sip.splitlines() if "1001" in l][:2]
-                    tg_send_raw(f"📡 信号与网络：\n{csq}\n{cops}\n\n☎️ SIP 状态：\n" + "\n".join(sip_line) + f"\n\n🔔 通知渠道：{ch_now}")
+                    vps_st = modem._get_vps_trunk_state()
+                    vps_txt = "在线 (PushKit)" if vps_st["available"] else ("离线" if vps_st["configured"] else "未配置")
+                    tg_send_raw(
+                        f"📡 信号与网络：\n{csq}\n{cops}\n\n"
+                        f"☎️ SIP 状态（模式: {sm_now}）：\n" + "\n".join(sip_line) +
+                        f"\n☁️ VPS 中继：{vps_txt}\n🔔 通知渠道：{ch_now}"
+                    )
                 elif ch_now == "lark":
                     tg_send_raw("ℹ️ 当前模式为 lark（发送 /channel telegram 或 /channel both 可切回 Telegram）")
                 elif text.lower().startswith("/sms"):
@@ -1127,8 +1265,8 @@ def run_telegram_loop(modem: ModemController):
                         tg_send_raw("格式：/call 号码")
                         continue
                     num = re.sub(r"[ ().-]", "", m.group(1))
-                    tg_send_raw(f"📞 正在呼叫你的 Linphone，接起后将拨打 {num}...")
-                    subprocess.Popen(["asterisk", "-rx", f"channel originate PJSIP/1001 extension {num}@from-sip"])
+                    ok, err, target_label = modem.originate_callback(num)
+                    tg_send_raw(f"📞 正在振铃你的 {target_label}，接起后将拨打 {num}..." if ok else f"❌ 呼叫失败: {err}")
                 elif text.lower().startswith("/hangup"):
                     modem.send_at("AT+CHUP")
                     try:
@@ -1183,6 +1321,11 @@ WEB_HTML = """<!doctype html>
         <option value="lark">渠道: 仅 Lark</option>
         <option value="telegram">渠道: 仅 Telegram</option>
       </select>
+      <select id="sipModeSel" onchange="setSipMode()" style="width:auto;margin:0;padding:6px 10px;background:#334155;color:#f1f5f9;border:1px solid #475569;border-radius:8px;font-size:13px;">
+        <option value="local">SIP: 本地直连 (Linphone)</option>
+        <option value="vps">SIP: VPS PushKit (CallKit)</option>
+        <option value="both">SIP: 双路同振 (本地+VPS)</option>
+      </select>
       <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);cursor:pointer;">
         <input type="checkbox" id="urgentChk" onchange="setUrgent()" style="width:auto;margin:0;"> 来电加急
       </label>
@@ -1202,6 +1345,7 @@ WEB_HTML = """<!doctype html>
     <div class="card"><div class="label">运营商 / 网络</div><div class="val" id="cops">-</div></div>
     <div class="card"><div class="label">4G 信号 (CSQ)</div><div class="val" id="csq">-</div></div>
     <div class="card"><div class="label">Linphone (SIP 1001)</div><div class="val" id="sip">-</div></div>
+    <div class="card"><div class="label">VPS 中继 (PushKit)</div><div class="val" id="vps">-</div></div>
     <div class="card"><div class="label">当前通话状态</div><div class="val" id="call">-</div></div>
   </div>
   <div class="panels">
@@ -1212,10 +1356,10 @@ WEB_HTML = """<!doctype html>
       <button onclick="sendSms()">发送短信</button>
     </div>
     <div class="card">
-      <div class="label">发起通话（先振铃 Linphone）</div>
+      <div class="label">发起通话（先振铃 SIP 客户端）</div>
       <input id="callNum" placeholder="要拨打的号码">
       <button onclick="makeCall()">呼叫对方</button>
-      <p style="font-size:12px;color:var(--muted);margin:10px 0 0;">点击后你的 Linphone 会先响铃，接起后自动通过 4G 卡拨出；也可直接在 Linphone 拨号盘拨号。</p>
+      <p style="font-size:12px;color:var(--muted);margin:10px 0 0;">点击后会按当前 SIP 路由（Linphone 或 VPS PushKit/Groundwire）先响铃，接起后自动通过 4G 卡拨出；也可直接在 SIP 客户端拨号盘拨号。</p>
     </div>
   </div>
   <div class="card">
@@ -1233,9 +1377,14 @@ async function loadStatus(){
   const sipEl = document.getElementById('sip');
   sipEl.textContent = d.sip_online ? '在线 (可用)' : '离线 (未注册)';
   sipEl.className = 'val ' + (d.sip_online ? 'ok' : 'warn');
+  const vpsEl = document.getElementById('vps');
+  if(d.vps_trunk_online){ vpsEl.textContent = '在线 (PushKit)'; vpsEl.className = 'val ok'; }
+  else if(d.vps_trunk_configured){ vpsEl.textContent = '离线 (未注册)'; vpsEl.className = 'val err'; }
+  else { vpsEl.textContent = '未配置'; vpsEl.className = 'val'; }
   const map = {idle:'空闲', ringing:'振铃中...', active:'通话中'};
   document.getElementById('call').textContent = map[d.call_state] || d.call_state;
   if(d.notify_channel) document.getElementById('channelSel').value = d.notify_channel;
+  if(d.sip_mode) document.getElementById('sipModeSel').value = d.sip_mode;
   document.getElementById('urgentChk').checked = d.lark_urgent_call !== false;
   document.getElementById('spamChk').checked = d.spam_block_enabled !== false;
   if(d.ring_retry_sec != null) document.getElementById('retrySec').value = d.ring_retry_sec;
@@ -1260,7 +1409,7 @@ async function makeCall(){
   const number = document.getElementById('callNum').value.trim();
   if(!number) return toast('请填写号码');
   const r = await fetch('/api/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({number})});
-  const d = await r.json(); toast(d.ok ? '正在振铃你的 Linphone...' : d.error);
+  const d = await r.json(); toast(d.ok ? ('正在振铃你的 ' + (d.target || 'SIP 客户端') + '...') : d.error);
 }
 async function testTg(){
   const r = await fetch('/api/test_tg',{method:'POST'}); const d = await r.json();
@@ -1271,6 +1420,12 @@ async function setChannel(){
   const r = await fetch('/api/channel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel})});
   const d = await r.json();
   toast(d.ok ? ('渠道已切换为: ' + channel) : ('切换失败: ' + d.error));
+}
+async function setSipMode(){
+  const sip_mode = document.getElementById('sipModeSel').value;
+  const r = await fetch('/api/sip_mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sip_mode})});
+  const d = await r.json();
+  toast(d.ok ? ('SIP 路由已切换为: ' + sip_mode) : ('切换失败: ' + d.error));
 }
 async function setUrgent(){
   const urgent = document.getElementById('urgentChk').checked;
@@ -1325,16 +1480,22 @@ def get_status_snapshot(modem: ModemController):
         sip_online = "Avail" in sip or "Not in use" in sip
     except Exception:
         pass
+    vps_st = modem._get_vps_trunk_state()
+    cfg = load_lark_config()
     return {
         "csq": csq_str,
         "operator": op_str,
         "sip_online": sip_online,
+        "sip_mode": get_sip_mode(cfg),
+        "vps_trunk_name": vps_st["trunk"],
+        "vps_trunk_configured": vps_st["configured"],
+        "vps_trunk_online": vps_st["available"],
         "call_state": modem.call_state,
-        "notify_channel": (load_lark_config().get("notify_channel") or "both").lower(),
-        "lark_urgent_call": bool(load_lark_config().get("lark_urgent_call", True)),
-        "ring_retry_sec": max(0.5, min(10.0, float(load_lark_config().get("ring_retry_sec", 1)))),
-        "spam_block_enabled": bool(load_lark_config().get("spam_block_enabled", True)),
-        "blocked_numbers": list(load_lark_config().get("blocked_numbers") or []),
+        "notify_channel": (cfg.get("notify_channel") or "both").lower(),
+        "lark_urgent_call": bool(cfg.get("lark_urgent_call", True)),
+        "ring_retry_sec": max(0.5, min(10.0, float(cfg.get("ring_retry_sec", 1)))),
+        "spam_block_enabled": bool(cfg.get("spam_block_enabled", True)),
+        "blocked_numbers": list(cfg.get("blocked_numbers") or []),
         "history": load_history(),
     }
 
@@ -1379,8 +1540,16 @@ def start_web_server(modem: ModemController):
                 num = re.sub(r"[ ().-]", "", str(data.get("number", "")))
                 if not num:
                     return self._json(400, {"ok": False, "error": "号码为空"})
-                subprocess.Popen(["asterisk", "-rx", f"channel originate PJSIP/1001 extension {num}@from-sip"])
-                self._json(200, {"ok": True})
+                ok, err, target_label = modem.originate_callback(num)
+                self._json(200 if ok else 400, {"ok": ok, "error": err, "target": target_label})
+            elif self.path == "/api/sip_mode":
+                sm = str(data.get("sip_mode", "")).strip().lower()
+                if sm not in ("local", "vps", "both"):
+                    return self._json(400, {"ok": False, "error": "invalid sip_mode (use local, vps, or both)"})
+                cfg = load_lark_config()
+                cfg["sip_mode"] = sm
+                save_lark_config(cfg)
+                self._json(200, {"ok": True, "sip_mode": sm})
             elif self.path == "/api/test_tg":
                 tg_send("🔔 来自 Web 管理面板的测试消息")
                 self._json(200, {"ok": True})

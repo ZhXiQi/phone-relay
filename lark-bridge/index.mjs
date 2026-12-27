@@ -85,6 +85,18 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         return;
       }
 
+      const smMatch = text.match(/^\/sipmode\s+(local|vps|both)$/i);
+      if (smMatch) {
+        const sip_mode = smMatch[1].toLowerCase();
+        const r = await relayFetch('/api/sip_mode', {
+          method: 'POST',
+          body: JSON.stringify({ sip_mode }),
+        });
+        const labels = { local: '本地直连 (Linphone)', vps: 'VPS PushKit (CallKit)', both: '双路同振 (本地+VPS)' };
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `✅ SIP 路由已切换为：${sip_mode}（${labels[sip_mode]}）` : `❌ 切换失败：${r.error}`);
+        return;
+      }
+
       const urgMatch = text.match(/^\/urgent\s+(on|off)$/i);
       if (urgMatch) {
         const urgent = urgMatch[1].toLowerCase() === 'on';
@@ -154,10 +166,11 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
           [
             `📱 树莓派 4G 电话/短信助手（当前渠道: ${auth.channel || 'lark'}）：`,
             '/sms +号码 内容 — 发送短信',
-            '/call +号码 — 呼叫（先振铃你的 Linphone，接起后拨出）',
+            '/call +号码 — 呼叫（先振铃你的 SIP 客户端，接起后拨出）',
             '/hangup — 挂断/拒接当前通话',
-            '/status — 查看信号、运营商与 SIP 状态',
+            '/status — 查看信号、运营商与 SIP/VPS 状态',
             '/channel telegram|lark|both — 切换通知渠道',
+            '/sipmode local|vps|both — 切换 SIP 路由（本地 Linphone / VPS PushKit / 双路同振）',
             '/urgent on|off — 开启或关闭来电加急',
             '/retry <0.5-10> — 设置来电重试振铃间隔（秒，默认 1s，最长 10s）',
             '/spam on|off — 开启或关闭骚扰电话拦截',
@@ -172,10 +185,11 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
       if (/^\/status$/i.test(text)) {
         const d = await relayFetch('/api/status');
         const map = { idle: '空闲', ringing: '振铃中...', active: '通话中' };
+        const vpsTxt = d.vps_trunk_online ? '在线 (PushKit)' : (d.vps_trunk_configured ? '离线' : '未配置');
         await replyText(
           msg.message_id,
           msg.chat_id,
-          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 1} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
+          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☁️ VPS 中继：${vpsTxt}\n🔀 SIP 路由：${d.sip_mode || 'local'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 1} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
         );
         return;
       }
@@ -205,7 +219,7 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
           method: 'POST',
           body: JSON.stringify({ number: num }),
         });
-        await replyText(msg.message_id, msg.chat_id, r.ok ? `📞 正在振铃你的 Linphone，接起后将拨打 ${num}...` : `❌ 呼叫失败：${r.error || '未知错误'}`);
+        await replyText(msg.message_id, msg.chat_id, r.ok ? `📞 正在振铃你的 ${r.target || 'SIP 客户端'}，接起后将拨打 ${num}...` : `❌ 呼叫失败：${r.error || '未知错误'}`);
         return;
       }
 

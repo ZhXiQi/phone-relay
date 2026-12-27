@@ -40,3 +40,57 @@ qualify_timeout=3.0
 minimum_expiration=30
 default_expiration=120
 maximum_expiration=300
+
+; =============================================================================
+; 可选：公网 IPv4 VPS 中继干线（用于对接 Groundwire / Acrobits PushKit + CallKit）
+; 通过 Tailscale / WireGuard 隧道主动向 VPS 注册，树莓派无需公网 IP 或端口映射。
+; 启用方法：取消下方整段注释，替换 CHANGE_ME_VPS_VPN_IP 与 CHANGE_ME_TRUNK_STRONG_PASSWORD，
+; 详见 vps/README.md
+; =============================================================================
+;[vps-trunk-reg]
+;type=registration
+;transport=transport-tcp
+;outbound_auth=vps-trunk-auth
+;server_uri=sip:CHANGE_ME_VPS_VPN_IP:5060
+;client_uri=sip:pi-trunk@CHANGE_ME_VPS_VPN_IP:5060
+;contact_user=pi-trunk
+;retry_interval=30
+;expiration=120
+;
+;[vps-trunk-auth]
+;type=auth
+;auth_type=userpass
+;username=pi-trunk
+;password=CHANGE_ME_TRUNK_STRONG_PASSWORD
+;
+;[vps-trunk]
+;type=aor
+;contact=sip:CHANGE_ME_VPS_VPN_IP:5060
+;qualify_frequency=25
+;qualify_timeout=3.0
+;
+;[vps-trunk]
+;type=endpoint
+;transport=transport-tcp
+;context=from-vps
+;disallow=all
+;allow=ulaw
+;allow=alaw
+;allow=opus
+;allow=g722
+;outbound_auth=vps-trunk-auth
+;aors=vps-trunk
+;from_user=pi-trunk
+;direct_media=no
+;rtp_symmetric=yes
+;force_rport=yes
+;rewrite_contact=yes
+;send_pai=yes
+;send_rpid=yes
+;trust_id_inbound=yes
+;timers=no
+;
+;[vps-trunk-identify]
+;type=identify
+;endpoint=vps-trunk
+;match=CHANGE_ME_VPS_VPN_IP

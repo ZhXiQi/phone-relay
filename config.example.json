@@ -1,5 +1,7 @@
 {
   "notify_channel": "lark",
+  "sip_mode": "local",
+  "vps_trunk_name": "vps-trunk",
   "telegram_bot_token": "",
   "telegram_allowed_chat_id": 0,
   "lark_domain": "https://open.larksuite.com",

@@ -6,6 +6,9 @@
 ## 功能特性
 
 - **实时语音接听与拨打**：通过 Asterisk PJSIP + AudioSocket 桥接 SIM7600 USB PCM（`/dev/ttyUSB4`）与手机/电脑端 Linphone，支持双向 8kHz PCM 实时通话。
+- **iOS 原生 PushKit + CallKit 零漏接支持（可选公网 VPS 中转）**：
+  - 保留原有局域网 / Tailscale 直连 Linphone（`local` 模式）零改动；
+  - 新增公网 IPv4 VPS 中继支持（`vps` / `both` 模式）：树莓派通过现有 Tailscale / WireGuard 主动向 VPS Asterisk 注册（无需家宽公网 IP 或端口映射），iOS 端使用 **Groundwire / Acrobits Softphone / Bria** 连 VPS 即可锁屏原生全屏振铃，并支持一键热切换 `local` / `vps` / `both`（VPS 离线时 `both` 模式自动回退本地唤醒），详见 [vps/README.md](vps/README.md)。
 - **iOS 后台唤醒重试 + 拒接识别**：
   - 来电时 `+CLIP` 到达即刻触发，通知与振铃并行下发；按可配置间隔（`0.5–10` 秒，默认 `1` 秒）检测重注册（含同端口刷新）与无 `180 Ringing` 死通道，打开 Linphone 后 1 秒内自动重响；
   - 在 Linphone 上主动拒接（`486`/`603`）时自动挂断 4G 通话并停止重试。
@@ -29,6 +32,13 @@
 └── asterisk/                # Asterisk SIP 与拨号计划配置
     ├── extensions.conf
     └── pjsip.conf.example
+└── vps/                     # 可选：公网 IPv4 VPS 中转部署包（PushKit/CallKit）
+    ├── README.md
+    ├── setup-vps.sh
+    └── asterisk/
+        ├── pjsip.conf.example
+        ├── extensions.conf
+        └── rtp.conf
 ```
 
 ## 快速部署
@@ -55,6 +65,7 @@
 | `/call <号码>` | 发起通话（先振铃 Linphone，接起后拨出） | `/call 13800138000` |
 | `/hangup` | 挂断 / 拒接当前通话 | `/hangup` |
 | `/channel <模式>` | 切换通知与控制渠道（`telegram` / `lark` / `both`） | `/channel lark` |
+| `/sipmode <模式>` | 切换接听路由（`local` 本地 Linphone / `vps` VPS PushKit / `both` 双路同振） | `/sipmode vps` |
 | `/urgent <on\|off>` | 开启或关闭 Lark 来电应用内加急提醒 | `/urgent on` |
 | `/retry <0.5-10>` | 设置来电重试振铃间隔（单位：秒，默认 `1` 秒，最长 `10` 秒） | `/retry 1` |
 | `/spam <on\|off>` | 开启或关闭骚扰电话拦截 | `/spam on` |
