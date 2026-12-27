@@ -28,6 +28,7 @@ SPAM_CACHE_LOCK = threading.Lock()
 LARK_CONFIG_FILE = "/opt/phone-relay/lark_config.json"
 LARK_CONFIG_LOCK = threading.Lock()
 _LARK_TOKEN_CACHE = {"token": "", "exp": 0.0}
+_LARK_TOKEN_LOCK = threading.Lock()
 
 GSM7_BASIC = (
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
@@ -66,7 +67,13 @@ def tg_api(method, payload=None, timeout=35):
     cmd = ["curl", "-sS", "--max-time", str(timeout), url]
     if payload is not None:
         cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(payload)])
-    out = subprocess.check_output(cmd, timeout=timeout + 2)
+    try:
+        out = subprocess.check_output(cmd, timeout=timeout + 2, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        err_msg = (e.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"tg_api({method}) failed (rc={e.returncode}): {err_msg}") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"tg_api({method}) timed out after {timeout}s") from None
     return json.loads(out.decode("utf-8"))
 
 def load_lark_config():
@@ -85,7 +92,7 @@ def load_lark_config():
             "lark_app_secret": "",
             "lark_open_id": "",
             "lark_urgent_call": True,
-            "ring_retry_sec": 2,
+            "ring_retry_sec": 1,
             "spam_block_enabled": True,
             "block_unknown": False,
             "spam_online_check": True,
@@ -102,28 +109,39 @@ def save_lark_config(cfg):
         os.chmod(tmp, 0o600)
         os.replace(tmp, LARK_CONFIG_FILE)
 
-def lark_get_token(cfg):
-    now = time.time()
-    if _LARK_TOKEN_CACHE["token"] and now < _LARK_TOKEN_CACHE["exp"] - 60:
-        return _LARK_TOKEN_CACHE["token"]
-    domain = (cfg.get("lark_domain") or "https://open.larksuite.com").rstrip("/")
-    app_id = cfg.get("lark_app_id") or ""
-    app_secret = cfg.get("lark_app_secret") or ""
-    if not app_id or not app_secret:
-        return ""
-    cmd = [
-        "curl", "-sS", "--max-time", "10",
-        f"{domain}/open-apis/auth/v3/tenant_access_token/internal",
-        "-H", "Content-Type: application/json",
-        "-d", json.dumps({"app_id": app_id, "app_secret": app_secret}),
-    ]
-    out = subprocess.check_output(cmd, timeout=12)
-    res = json.loads(out.decode("utf-8"))
-    tok = res.get("tenant_access_token") or ""
-    if tok:
-        _LARK_TOKEN_CACHE["token"] = tok
-        _LARK_TOKEN_CACHE["exp"] = now + int(res.get("expire", 7200))
-    return tok
+def lark_get_token(cfg, force_refresh=False):
+    with _LARK_TOKEN_LOCK:
+        now = time.time()
+        if not force_refresh and _LARK_TOKEN_CACHE["token"] and now < _LARK_TOKEN_CACHE["exp"] - 300:
+            return _LARK_TOKEN_CACHE["token"]
+        domain = (cfg.get("lark_domain") or "https://open.larksuite.com").rstrip("/")
+        app_id = cfg.get("lark_app_id") or ""
+        app_secret = cfg.get("lark_app_secret") or ""
+        if not app_id or not app_secret:
+            return ""
+        cmd = [
+            "curl", "-sS", "--max-time", "8",
+            f"{domain}/open-apis/auth/v3/tenant_access_token/internal",
+            "-H", "Content-Type: application/json",
+            "-d", json.dumps({"app_id": app_id, "app_secret": app_secret}),
+        ]
+        out = subprocess.check_output(cmd, timeout=10)
+        res = json.loads(out.decode("utf-8"))
+        tok = res.get("tenant_access_token") or ""
+        if tok:
+            _LARK_TOKEN_CACHE["token"] = tok
+            _LARK_TOKEN_CACHE["exp"] = now + int(res.get("expire", 7200))
+        return tok
+
+def run_lark_token_refresher():
+    while True:
+        try:
+            cfg = load_lark_config()
+            if cfg.get("lark_app_id") and cfg.get("lark_app_secret"):
+                lark_get_token(cfg)
+        except Exception as e:
+            print("Lark token refresh warn:", e, flush=True)
+        time.sleep(1800)
 
 def lark_send(text, urgent=False):
     cfg = load_lark_config()
@@ -181,7 +199,7 @@ def tg_send_raw(text):
     except Exception as e:
         print("TG send error:", e, flush=True)
 
-def lookup_phone_location(number):
+def lookup_phone_location(number, max_time=1.0, cache_only=False):
     digits = re.sub(r"\D", "", str(number or ""))
     if digits.startswith("86") and len(digits) == 13:
         digits = digits[2:]
@@ -197,11 +215,13 @@ def lookup_phone_location(number):
             cache = {}
         if prefix in cache:
             return cache[prefix]
+    if cache_only:
+        return ""
     loc = ""
     try:
         out = subprocess.check_output(
-            ["curl", "-sS", "--max-time", "1.5", f"https://cx.shouji.360.cn/phonearea.php?number={digits}"],
-            timeout=2.5,
+            ["curl", "-sS", "--max-time", str(max_time), f"https://cx.shouji.360.cn/phonearea.php?number={digits}"],
+            timeout=max_time + 0.8,
         )
         res = json.loads(out.decode("utf-8"))
         if res.get("code") == 0 and isinstance(res.get("data"), dict):
@@ -235,9 +255,10 @@ def lookup_phone_location(number):
             os.replace(tmp, LOC_CACHE_FILE)
     return loc
 
-def format_num_with_loc(number):
+def format_num_with_loc(number, loc=None):
     num = number or "未知号码"
-    loc = lookup_phone_location(num)
+    if loc is None:
+        loc = lookup_phone_location(num)
     return f"{num}（{loc}）" if loc else num
 
 def _norm_num(number):
@@ -247,9 +268,9 @@ def _norm_num(number):
         digits = digits[2:]
     return raw, digits
 
-def lookup_online_spam(digits, keywords):
+def lookup_online_spam(digits, keywords, max_time=1.0, cache_only=False):
     if not digits or len(digits) < 7:
-        return ""
+        return "", True
     now = time.time()
     with SPAM_CACHE_LOCK:
         cache = {}
@@ -260,12 +281,14 @@ def lookup_online_spam(digits, keywords):
             cache = {}
         ent = cache.get(digits)
         if isinstance(ent, dict) and now - ent.get("ts", 0) < 86400 * 7:
-            return ent.get("tag", "")
+            return ent.get("tag", ""), True
+    if cache_only:
+        return "", False
     tag = ""
     try:
         out = subprocess.check_output(
-            ["curl", "-sS", "-L", "--max-time", "1.5", "-A", "Mozilla/5.0", f"https://www.so.com/s?q={digits}"],
-            timeout=2.5,
+            ["curl", "-sS", "-L", "--max-time", str(max_time), "-A", "Mozilla/5.0", f"https://www.so.com/s?q={digits}"],
+            timeout=max_time + 0.8,
         )
         html = out.decode("utf-8", errors="ignore")
         m = re.search(r"被\s*\d+\s*位[^<]{0,20}标记为\s*([^\s<\"'，。；]+)", html)
@@ -292,9 +315,9 @@ def lookup_online_spam(digits, keywords):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cache, f, ensure_ascii=False)
         os.replace(tmp, SPAM_CACHE_FILE)
-    return tag
+    return tag, True
 
-def check_spam_block(number):
+def check_spam_block(number, allow_online=True, max_time=1.0):
     cfg = load_lark_config()
     if not cfg.get("spam_block_enabled", True):
         return False, ""
@@ -319,7 +342,7 @@ def check_spam_block(number):
                 return True, f"黑名单前缀({b})"
     if cfg.get("spam_online_check", True):
         kws = cfg.get("spam_keywords") or ["骚扰", "诈骗", "广告", "推销", "中介", "催收", "贷款", "响一声"]
-        tag = lookup_online_spam(digits, kws)
+        tag, _ = lookup_online_spam(digits, kws, max_time=max_time, cache_only=not allow_online)
         if tag:
             return True, f"在线标记({tag})"
     return False, ""
@@ -482,6 +505,8 @@ def encode_pdu(number, text):
 class ModemController:
     def __init__(self):
         self.lock = threading.Lock()
+        self._ring_lock = threading.Lock()
+        self._ring_timer = None
         self.fd = open_serial_raw(AT_PORT)
         self.buf = b""
         self.waiters = []
@@ -574,14 +599,21 @@ class ModemController:
 
         if line == "RING":
             if self.call_state == "idle":
-                self.call_state = "ringing"
-                self.caller_num = ""
-                self.call_notified = False
-                threading.Timer(1.2, self._trigger_incoming_ring).start()
+                with self._ring_lock:
+                    self.call_state = "ringing"
+                    self.caller_num = ""
+                    self.call_notified = False
+                    if self._ring_timer:
+                        self._ring_timer.cancel()
+                    self._ring_timer = threading.Timer(1.2, self._trigger_incoming_ring)
+                    self._ring_timer.daemon = True
+                    self._ring_timer.start()
         elif line.startswith("+CLIP:"):
             m = re.search(r'\+CLIP:\s*"([^"]*)"', line)
             if m:
                 self.caller_num = m.group(1)
+            if self.call_state == "ringing" and not self.call_notified:
+                threading.Thread(target=self._trigger_incoming_ring, daemon=True).start()
         elif line.startswith("+CMTI:"):
             m = re.search(r'\+CMTI:\s*"[^"]*",(\d+)', line)
             if m:
@@ -593,87 +625,231 @@ class ModemController:
         elif line == "NO CARRIER" or line.startswith("VOICE CALL: END") or line.startswith("MISSED_CALL:"):
             self._handle_call_end()
 
-    def _get_sip_contact(self):
+    def _get_sip_contact_state(self):
+        state = {"uri": "", "hash": "", "status": "", "exp": 0, "available": False}
         try:
-            out = subprocess.check_output(["asterisk", "-rx", "pjsip show contacts"], text=True, stderr=subprocess.STDOUT, timeout=3)
+            out = subprocess.check_output(["asterisk", "-rx", "pjsip show contacts"], text=True, stderr=subprocess.STDOUT, timeout=2.5)
             for line in out.splitlines():
                 if "1001/sip:" in line:
-                    return line.split()[1]
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        state["uri"] = parts[1]
+                        state["hash"] = parts[2]
+                        state["status"] = parts[3]
+                    elif len(parts) >= 2:
+                        state["uri"] = parts[1]
+                    break
         except Exception:
             pass
-        return ""
-
-    def _has_active_pjsip_1001(self):
-        try:
-            out = subprocess.check_output(["asterisk", "-rx", "core show channels concise"], text=True, stderr=subprocess.STDOUT, timeout=3)
-            return ("PJSIP/1001" in out) or ("@ring-1001" in out)
-        except Exception:
-            return False
-
-    def _ring_retry_loop(self):
-        last_contact = ""
-        while self.call_state == "ringing":
-            cur_contact = self._get_sip_contact()
-            has_chan = self._has_active_pjsip_1001()
-            if cur_contact and (not has_chan or (last_contact and cur_contact != last_contact)):
-                if has_chan and cur_contact != last_contact:
-                    print(f"Linphone re-registered ({cur_contact}), re-originating ring...", flush=True)
-                    try:
-                        subprocess.run(["asterisk", "-rx", "channel request hangup all"], timeout=3, check=False)
-                    except Exception:
-                        pass
-                    time.sleep(0.2)
-                last_contact = cur_contact
-                try:
-                    cid = re.sub(r"[^+0-9*#]", "", self.caller_num or "")
-                    ext = cid if cid else "s"
-                    loc = lookup_phone_location(cid).replace(" ", "")
-                    cname = f"{cid}-{loc}" if (cid and loc) else (cid or "Unknown")
-                    subprocess.run(["asterisk", "-rx", f"dialplan set global CALLER_NAME {cname}"], timeout=2, check=False)
-                    subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@ring-1001 extension answer_sim@sim7600-in"])
-                except Exception as e:
-                    print("Ring originate err:", e, flush=True)
-            elif not cur_contact:
-                last_contact = ""
+        if state["uri"]:
             try:
-                interval = float(load_lark_config().get("ring_retry_sec", 2))
+                db_out = subprocess.check_output(["asterisk", "-rx", "database show registrar/contact"], text=True, stderr=subprocess.STDOUT, timeout=2.0)
+                for line in db_out.splitlines():
+                    if "/registrar/contact/1001" in line:
+                        m_exp = re.search(r'"expiration_time"\s*:\s*"?(\d+)"?', line)
+                        if m_exp:
+                            state["exp"] = int(m_exp.group(1))
+                        m_uri = re.search(r'"uri"\s*:\s*"([^"]+)"', line)
+                        if m_uri:
+                            state["uri"] = m_uri.group(1)
+                        break
             except Exception:
-                interval = 2.0
-            interval = max(1.0, min(10.0, interval))
+                pass
+            state["available"] = state["status"].lower() != "unavail"
+        return state
+
+    def _get_ring_channels(self):
+        chans = []
+        is_ringing_or_up = False
+        try:
+            out = subprocess.check_output(["asterisk", "-rx", "core show channels concise"], text=True, stderr=subprocess.STDOUT, timeout=2.5)
+            for line in out.splitlines():
+                if not line.strip():
+                    continue
+                fields = line.split("!")
+                ch = fields[0]
+                if "PJSIP/1001" in ch or "@ring-1001" in ch:
+                    chans.append(ch)
+                    if "PJSIP/1001" in ch and len(fields) > 4 and fields[4] in ("Ringing", "Up"):
+                        is_ringing_or_up = True
+        except Exception:
+            pass
+        return chans, is_ringing_or_up
+
+    def _hangup_ring_channels(self, chans=None):
+        if chans is None:
+            chans, _ = self._get_ring_channels()
+        for ch in chans:
+            try:
+                subprocess.run(["asterisk", "-rx", f"channel request hangup {ch}"], timeout=2, check=False)
+            except Exception:
+                pass
+        deadline = time.time() + 0.6
+        while time.time() < deadline:
+            rem, _ = self._get_ring_channels()
+            if not rem:
+                break
+            time.sleep(0.1)
+
+    def _originate_ring(self, loc=""):
+        cid = re.sub(r"[^+0-9*#]", "", self.caller_num or "")
+        ext = cid if cid else "s"
+        loc_compact = (loc or "").replace(" ", "")
+        cname = f"{cid}-{loc_compact}" if (cid and loc_compact) else (cid or "Unknown")
+        subprocess.run(["asterisk", "-rx", f"dialplan set global CALLER_NAME {cname}"], timeout=2, check=False)
+        subprocess.Popen(["asterisk", "-rx", f"channel originate Local/{ext}@ring-1001 extension answer_sim@sim7600-in"])
+
+    def _ring_retry_loop(self, cached_loc=""):
+        last_sig = None
+        last_originate_ts = 0.0
+        dead_retry_after = 4.5
+        while self.call_state == "ringing":
+            st = self._get_sip_contact_state()
+            chans, is_ringing_or_up = self._get_ring_channels()
+            has_chan = bool(chans)
+            cur_sig = (st["uri"], st["hash"], st["exp"]) if st["available"] else None
+            now = time.time()
+
+            if st["available"]:
+                need_originate = False
+                if not has_chan:
+                    need_originate = True
+                elif not is_ringing_or_up and last_sig is not None and cur_sig != last_sig:
+                    print(f"Linphone re-registered ({st['uri']}, exp={st['exp']}), re-originating ring...", flush=True)
+                    self._hangup_ring_channels(chans)
+                    need_originate = True
+                elif not is_ringing_or_up and last_originate_ts > 0 and (now - last_originate_ts) >= dead_retry_after:
+                    print(f"No 180 Ringing after {now - last_originate_ts:.1f}s ({st['uri']}), retrying ring...", flush=True)
+                    self._hangup_ring_channels(chans)
+                    need_originate = True
+
+                if need_originate and self.call_state == "ringing":
+                    last_sig = cur_sig
+                    last_originate_ts = time.time()
+                    try:
+                        self._originate_ring(cached_loc)
+                    except Exception as e:
+                        print("Ring originate err:", e, flush=True)
+            else:
+                if has_chan and not is_ringing_or_up and last_originate_ts > 0 and (now - last_originate_ts) >= 2.0:
+                    self._hangup_ring_channels(chans)
+                last_sig = None
+
+            try:
+                interval = float(load_lark_config().get("ring_retry_sec", 1))
+            except Exception:
+                interval = 1.0
+            interval = max(0.5, min(10.0, interval))
             time.sleep(interval)
 
     def _trigger_incoming_ring(self):
-        if self.call_state != "ringing" or self.call_notified:
-            return
-        self.call_notified = True
-        num = self.caller_num or "未知号码"
-        blocked, reason = check_spam_block(self.caller_num)
+        with self._ring_lock:
+            if self.call_state != "ringing" or self.call_notified:
+                return
+            self.call_notified = True
+            if self._ring_timer:
+                self._ring_timer.cancel()
+                self._ring_timer = None
+            caller_num = self.caller_num
+
+        num = caller_num or "未知号码"
+        # 1. Instant local whitelist/blacklist/cached-spam check (<1ms)
+        blocked, reason = check_spam_block(caller_num, allow_online=False)
         if blocked:
             self.call_state = "idle"
             self.send_at("AT+CHUP")
             add_history("call_blocked", num, f"已拦截: {reason}")
-            tg_send(f"🛡️ 已拦截骚扰来电：{format_num_with_loc(num)}\n原因：{reason}", urgent=False)
+            threading.Thread(
+                target=tg_send,
+                args=(f"🛡️ 已拦截骚扰来电：{format_num_with_loc(num)}\n原因：{reason}", False),
+                daemon=True,
+            ).start()
             self.caller_num = ""
             return
-        tg_send(f"📞 来电：{format_num_with_loc(num)}\n正在你的 SIP 客户端（Linphone）响铃，请接听。", urgent=bool(load_lark_config().get("lark_urgent_call", True)))
-        threading.Thread(target=self._ring_retry_loop, daemon=True).start()
+
+        # 2. Fast parallel online lookup (capped <=1.0s) only if needed
+        loc_holder = [lookup_phone_location(num, cache_only=True)]
+        spam_holder = [(False, "")]
+        cfg = load_lark_config()
+        need_online_spam = bool(cfg.get("spam_block_enabled", True) and cfg.get("spam_online_check", True) and caller_num)
+        raw_n, digits_n = _norm_num(caller_num)
+        if need_online_spam:
+            # Skip online lookup if already whitelisted or cached
+            for w in cfg.get("whitelist_numbers") or []:
+                wr, wd = _norm_num(w)
+                if wd and (digits_n == wd or raw_n == wr):
+                    need_online_spam = False
+                    break
+            if need_online_spam:
+                _, cached = lookup_online_spam(digits_n, [], cache_only=True)
+                if cached:
+                    need_online_spam = False
+
+        workers = []
+        if need_online_spam:
+            def _do_spam():
+                spam_holder[0] = check_spam_block(caller_num, allow_online=True, max_time=0.9)
+            t = threading.Thread(target=_do_spam, daemon=True)
+            t.start()
+            workers.append(t)
+        if not loc_holder[0] and caller_num:
+            def _do_loc():
+                loc_holder[0] = lookup_phone_location(num, max_time=0.9)
+            t = threading.Thread(target=_do_loc, daemon=True)
+            t.start()
+            workers.append(t)
+        for t in workers:
+            t.join(timeout=1.0)
+
+        if self.call_state != "ringing":
+            return
+
+        blocked, reason = spam_holder[0]
+        if blocked:
+            self.call_state = "idle"
+            self.send_at("AT+CHUP")
+            add_history("call_blocked", num, f"已拦截: {reason}")
+            threading.Thread(
+                target=tg_send,
+                args=(f"🛡️ 已拦截骚扰来电：{format_num_with_loc(num, loc=loc_holder[0])}\n原因：{reason}", False),
+                daemon=True,
+            ).start()
+            self.caller_num = ""
+            return
+
+        # 3. Start SIP ringing AND send IM urgent notification in parallel!
+        loc = loc_holder[0]
+        threading.Thread(target=self._ring_retry_loop, args=(loc,), daemon=True).start()
+
+        sip_st = self._get_sip_contact_state()
+        if sip_st["available"]:
+            hint = "正在你的 SIP 客户端（Linphone）响铃，请接听。"
+        else:
+            hint = "⚠️ Linphone 当前离线/后台冻结，请立即打开 Linphone 接听（打开后 1 秒内自动响铃）。"
+        urgent = bool(cfg.get("lark_urgent_call", True))
+        threading.Thread(
+            target=tg_send,
+            args=(f"📞 来电：{format_num_with_loc(num, loc=loc)}\n{hint}", urgent),
+            daemon=True,
+        ).start()
 
     def _handle_call_end(self):
-        prev = self.call_state
-        num = self.caller_num or "未知号码"
-        self.call_state = "idle"
+        with self._ring_lock:
+            if self._ring_timer:
+                self._ring_timer.cancel()
+                self._ring_timer = None
+            prev = self.call_state
+            num = self.caller_num or "未知号码"
+            self.call_state = "idle"
         self.pcm_stop_event.set()
         if prev == "ringing":
             add_history("call_missed", num, "未接来电")
-            tg_send(f"📵 未接来电：{format_num_with_loc(num)}")
-            try:
-                subprocess.Popen(["asterisk", "-rx", "channel request hangup all"])
-            except Exception:
-                pass
+            threading.Thread(target=tg_send, args=(f"📵 未接来电：{format_num_with_loc(num)}",), daemon=True).start()
+            threading.Thread(target=self._hangup_ring_channels, daemon=True).start()
         elif prev == "active":
             dur = int(time.time() - self.call_start_ts) if self.call_start_ts else 0
             add_history("call_done", num, "通话结束", duration=dur)
-            tg_send(f"📞 通话结束：{format_num_with_loc(num)}（时长 {dur} 秒）")
+            threading.Thread(target=tg_send, args=(f"📞 通话结束：{format_num_with_loc(num)}（时长 {dur} 秒）",), daemon=True).start()
         self.caller_num = ""
         self.call_start_ts = 0.0
 
@@ -871,7 +1047,7 @@ def run_telegram_loop(modem: ModemController):
                     continue
                 ret_m = re.match(r"^/retry\s+(\d+(?:\.\d+)?)$", text, re.I)
                 if ret_m:
-                    sec = max(1.0, min(10.0, float(ret_m.group(1))))
+                    sec = max(0.5, min(10.0, float(ret_m.group(1))))
                     cfg = load_lark_config()
                     cfg["ring_retry_sec"] = sec
                     save_lark_config(cfg)
@@ -964,7 +1140,8 @@ def run_telegram_loop(modem: ModemController):
                     tg_send_raw("📵 已发送挂断指令")
         except Exception as e:
             print("TG poll error:", e, flush=True)
-            time.sleep(3)
+            ch_now = (load_lark_config().get("notify_channel") or "both").lower()
+            time.sleep(30 if ch_now == "lark" else 5)
 
 WEB_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -1014,7 +1191,7 @@ WEB_HTML = """<!doctype html>
       </label>
       <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);">
         重试(s)
-        <input type="number" id="retrySec" min="1" max="10" step="1" onchange="setRetry()" style="width:56px;margin:0;padding:4px 6px;background:#334155;color:#f1f5f9;border:1px solid #475569;border-radius:8px;font-size:13px;">
+        <input type="number" id="retrySec" min="0.5" max="10" step="0.5" onchange="setRetry()" style="width:56px;margin:0;padding:4px 6px;background:#334155;color:#f1f5f9;border:1px solid #475569;border-radius:8px;font-size:13px;">
       </label>
       <button class="sec" onclick="testTg()">测试通知</button>
       <button class="sec" onclick="hangupCall()">挂断</button>
@@ -1102,8 +1279,8 @@ async function setUrgent(){
   toast(d.ok ? ('来电加急已' + (urgent ? '开启' : '关闭')) : ('设置失败: ' + d.error));
 }
 async function setRetry(){
-  let seconds = Number(document.getElementById('retrySec').value || 2);
-  seconds = Math.max(1, Math.min(10, seconds));
+  let seconds = Number(document.getElementById('retrySec').value || 1);
+  seconds = Math.max(0.5, Math.min(10, seconds));
   document.getElementById('retrySec').value = seconds;
   const r = await fetch('/api/ring_retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds})});
   const d = await r.json();
@@ -1155,7 +1332,7 @@ def get_status_snapshot(modem: ModemController):
         "call_state": modem.call_state,
         "notify_channel": (load_lark_config().get("notify_channel") or "both").lower(),
         "lark_urgent_call": bool(load_lark_config().get("lark_urgent_call", True)),
-        "ring_retry_sec": max(1.0, min(10.0, float(load_lark_config().get("ring_retry_sec", 2)))),
+        "ring_retry_sec": max(0.5, min(10.0, float(load_lark_config().get("ring_retry_sec", 1)))),
         "spam_block_enabled": bool(load_lark_config().get("spam_block_enabled", True)),
         "blocked_numbers": list(load_lark_config().get("blocked_numbers") or []),
         "history": load_history(),
@@ -1232,10 +1409,10 @@ def start_web_server(modem: ModemController):
                 self._json(200, {"ok": True, "lark_urgent_call": val})
             elif self.path == "/api/ring_retry":
                 try:
-                    sec = float(data.get("seconds", 2))
+                    sec = float(data.get("seconds", 1))
                 except Exception:
                     return self._json(400, {"ok": False, "error": "invalid seconds"})
-                sec = max(1.0, min(10.0, sec))
+                sec = max(0.5, min(10.0, sec))
                 cfg = load_lark_config()
                 cfg["ring_retry_sec"] = sec
                 save_lark_config(cfg)
@@ -1280,6 +1457,7 @@ def start_web_server(modem: ModemController):
 
 if __name__ == "__main__":
     modem = ModemController()
+    threading.Thread(target=run_lark_token_refresher, daemon=True).start()
     threading.Thread(target=run_audiosocket_server, args=(modem,), daemon=True).start()
     threading.Thread(target=start_web_server, args=(modem,), daemon=True).start()
     threading.Thread(target=tg_send, args=(f"🟢 树莓派 4G 电话/短信网关已启动！（管理面板端口：{WEB_PORT}）",), daemon=True).start()
