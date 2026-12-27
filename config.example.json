@@ -7,7 +7,7 @@
   "lark_app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   "lark_open_id": "",
   "lark_urgent_call": true,
-  "ring_retry_sec": 2,
+  "ring_retry_sec": 1,
   "spam_block_enabled": true,
   "block_unknown": false,
   "spam_online_check": true,

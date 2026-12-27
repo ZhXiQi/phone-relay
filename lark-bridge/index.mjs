@@ -98,7 +98,7 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
 
       const retMatch = text.match(/^\/retry\s+(\d+(?:\.\d+)?)$/i);
       if (retMatch) {
-        const seconds = Math.max(1, Math.min(10, Number(retMatch[1])));
+        const seconds = Math.max(0.5, Math.min(10, Number(retMatch[1])));
         const r = await relayFetch('/api/ring_retry', {
           method: 'POST',
           body: JSON.stringify({ seconds }),
@@ -159,7 +159,7 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
             '/status — 查看信号、运营商与 SIP 状态',
             '/channel telegram|lark|both — 切换通知渠道',
             '/urgent on|off — 开启或关闭来电加急',
-            '/retry <1-10> — 设置来电重试振铃间隔（秒，最长 10s）',
+            '/retry <0.5-10> — 设置来电重试振铃间隔（秒，默认 1s，最长 10s）',
             '/spam on|off — 开启或关闭骚扰电话拦截',
             '/block <号码或前缀> — 加入拦截黑名单',
             '/unblock <号码或前缀> — 移出黑名单',
@@ -175,7 +175,7 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
         await replyText(
           msg.message_id,
           msg.chat_id,
-          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 2} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
+          `📡 运营商：${d.operator || '未知'}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 1} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
         );
         return;
       }

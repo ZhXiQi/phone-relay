@@ -3,6 +3,11 @@ type=transport
 protocol=udp
 bind=0.0.0.0:5060
 
+[transport-tcp]
+type=transport
+protocol=tcp
+bind=0.0.0.0:5060
+
 [1001]
 type=endpoint
 context=from-sip
@@ -18,6 +23,7 @@ direct_media=no
 rtp_symmetric=yes
 force_rport=yes
 rewrite_contact=yes
+timers=no
 
 [1001]
 type=auth
@@ -29,3 +35,8 @@ username=1001
 type=aor
 max_contacts=1
 remove_existing=yes
+qualify_frequency=25
+qualify_timeout=3.0
+minimum_expiration=30
+default_expiration=120
+maximum_expiration=300
