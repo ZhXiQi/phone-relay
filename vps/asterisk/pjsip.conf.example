@@ -1,0 +1,170 @@
+; =============================================================================
+; VPS Asterisk PJSIP 配置模板（公网 IPv4 中转 + PushKit/CallKit 接入）
+; 复制到 VPS 的 /etc/asterisk/pjsip.conf 并替换所有 CHANGE_ME_* 占位符
+; =============================================================================
+
+; --- 传输层（公网客户端建议优先使用 TLS 5061，次选 TCP 5060）---
+[transport-tls]
+type=transport
+protocol=tls
+bind=0.0.0.0:5061
+cert_file=/etc/asterisk/keys/fullchain.pem
+priv_key_file=/etc/asterisk/keys/privkey.pem
+method=tlsv1_2
+; 如果 VPS 在云厂商 NAT 后（如阿里云/腾讯云/AWS 轻量），填入公网 IPv4：
+external_media_address=CHANGE_ME_VPS_PUBLIC_IP
+external_signaling_address=CHANGE_ME_VPS_PUBLIC_IP
+local_net=10.0.0.0/8
+local_net=100.64.0.0/10
+local_net=172.16.0.0/12
+local_net=192.168.0.0/16
+
+[transport-tcp]
+type=transport
+protocol=tcp
+bind=0.0.0.0:5060
+external_media_address=CHANGE_ME_VPS_PUBLIC_IP
+external_signaling_address=CHANGE_ME_VPS_PUBLIC_IP
+local_net=10.0.0.0/8
+local_net=100.64.0.0/10
+local_net=172.16.0.0/12
+local_net=192.168.0.0/16
+
+; 安全建议：公网默认不开启 UDP 5060（易被全网 SIP 扫描器暴力探测）。
+; 仅在确需 UDP 客户端且已配好防火墙白名单时再取消下方注释：
+;[transport-udp]
+;type=transport
+;protocol=udp
+;bind=0.0.0.0:5060
+;external_media_address=CHANGE_ME_VPS_PUBLIC_IP
+;external_signaling_address=CHANGE_ME_VPS_PUBLIC_IP
+;local_net=10.0.0.0/8
+;local_net=100.64.0.0/10
+;local_net=172.16.0.0/12
+;local_net=192.168.0.0/16
+
+; =============================================================================
+; 1. iOS 客户端分机（Groundwire / Acrobits Softphone / Bria）
+; =============================================================================
+[1001]
+type=endpoint
+context=from-client
+disallow=all
+allow=ulaw
+allow=alaw
+allow=opus
+allow=g722
+allow=gsm
+auth=1001-auth
+aors=1001
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+send_pai=yes
+send_rpid=yes
+trust_id_outbound=yes
+timers=no
+rtp_keepalive=5
+rtp_timeout=45
+rtp_timeout_hold=300
+; 如需开启 SRTP 媒体加密（Groundwire/Acrobits 支持），取消下行注释：
+; media_encryption=sdes
+
+[1001-auth]
+type=auth
+auth_type=userpass
+username=1001
+password=CHANGE_ME_CLIENT_STRONG_PASSWORD
+
+[1001]
+type=aor
+; Acrobits SIPIS 云端 Push 网关需要较长的注册有效期以保持代注册在线
+max_contacts=2
+remove_existing=yes
+qualify_frequency=30
+qualify_timeout=3.0
+minimum_expiration=60
+default_expiration=3600
+maximum_expiration=7200
+
+; =============================================================================
+; 1b. 第二部手机分机（例如安卓 Linphone / Groundwire，双机同振互不踢下线）
+; =============================================================================
+[1002]
+type=endpoint
+context=from-client
+disallow=all
+allow=ulaw
+allow=alaw
+allow=opus
+allow=g722
+allow=gsm
+auth=1002-auth
+aors=1002
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+send_pai=yes
+send_rpid=yes
+trust_id_outbound=yes
+timers=no
+rtp_keepalive=5
+rtp_timeout=45
+rtp_timeout_hold=300
+
+[1002-auth]
+type=auth
+auth_type=userpass
+username=1002
+password=CHANGE_ME_CLIENT2_STRONG_PASSWORD
+
+[1002]
+type=aor
+max_contacts=2
+remove_existing=yes
+qualify_frequency=30
+qualify_timeout=3.0
+minimum_expiration=30
+default_expiration=3600
+maximum_expiration=7200
+
+; =============================================================================
+; 2. 树莓派中继干线（树莓派通过 Tailscale / WireGuard 主动注册到 VPS）
+;    无需树莓派具备任何公网 IP 或端口映射
+; =============================================================================
+[pi-trunk]
+type=endpoint
+context=from-pi
+disallow=all
+allow=ulaw
+allow=alaw
+allow=opus
+allow=g722
+auth=pi-trunk-auth
+aors=pi-trunk
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+trust_id_inbound=yes
+send_pai=yes
+send_rpid=yes
+timers=no
+
+[pi-trunk-auth]
+type=auth
+auth_type=userpass
+username=pi-trunk
+password=CHANGE_ME_TRUNK_STRONG_PASSWORD
+
+[pi-trunk]
+type=aor
+max_contacts=1
+remove_existing=yes
+qualify_frequency=25
+qualify_timeout=3.0
+minimum_expiration=30
+default_expiration=120
+maximum_expiration=300
