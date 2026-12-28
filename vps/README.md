@@ -53,9 +53,10 @@ sudo bash vps/setup-vps.sh
 
 > 若你有域名指向该 VPS，建议先用 `certbot certonly --standalone -d sip.example.com` 签发 Let's Encrypt 证书，再执行 `sudo SIP_DOMAIN=sip.example.com bash vps/setup-vps.sh`。
 
-然后编辑 VPS 上的 `/etc/asterisk/pjsip.conf`，替换 3 个占位符：
+然后编辑 VPS 上的 `/etc/asterisk/pjsip.conf`，替换占位符：
 - `CHANGE_ME_VPS_PUBLIC_IP`：VPS 公网 IPv4
-- `CHANGE_ME_CLIENT_STRONG_PASSWORD`：给 iPhone Groundwire/Acrobits 使用的强密码（建议 20 位以上随机串）
+- `CHANGE_ME_CLIENT_STRONG_PASSWORD`：给主手机分机 `1001`（iOS Groundwire/Acrobits）使用的强密码
+- `CHANGE_ME_CLIENT2_STRONG_PASSWORD`：给第二部手机分机 `1002`（如安卓 Linphone/Groundwire）使用的强密码（双机并发振铃、互不踢下线、先接起者通话）
 - `CHANGE_ME_TRUNK_STRONG_PASSWORD`：给树莓派 `vps-trunk` 注册使用的强密码
 
 启动并验证 VPS Asterisk：
@@ -107,7 +108,7 @@ sudo asterisk -rx "pjsip show endpoints"
 
 - `/sipmode local` — 仅走原有本地/Tailscale 直连 Linphone（默认，与旧版本行为 100% 一致）
 - `/sipmode vps` — 走公网 VPS PushKit + CallKit（iOS 锁屏原生秒响，Lark 仅做辅助通知/短信/记录）
-- `/sipmode both` — 本地 Linphone + VPS PushKit 双路同振（适合电脑开 Linphone + 手机装 Groundwire 同时接听；若 VPS 断线会自动回退到本地重试唤醒）
+- `/sipmode both` — 本地 Linphone + VPS PushKit 双路同振（适合电脑常驻开着 Linphone + 手机装 Groundwire 同时接听；注意当 VPS 在线时为保护 PushKit/CallKit 60 秒连续唤醒窗口，不会中途挂断重拨本地冻结客户端，而当 VPS 断线时会自动回退到本地 1 秒重试唤醒）
 
 发送 `/status` 可实时查看 `Linphone` 与 `VPS 中继` 两条链路的在线状态。
 

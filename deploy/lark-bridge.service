@@ -1,0 +1,20 @@
+[Unit]
+Description=Phone Relay Lark WebSocket Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/phone-relay/lark-bridge
+Environment=LARK_APP_ID=cli_xxxxxxxxxxxxxxxx
+Environment=LARK_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Environment=LARK_DOMAIN=lark
+Environment=RELAY_BASE=http://127.0.0.1:8088
+# If web_auth_token is enabled in lark_config.json, set the same token here:
+# Environment=WEB_AUTH_TOKEN=
+ExecStart=/usr/bin/node /opt/phone-relay/lark-bridge/index.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

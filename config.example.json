@@ -20,5 +20,11 @@
   "pcm_port": "/dev/ttyUSB4",
   "audiosocket_host": "127.0.0.1",
   "audiosocket_port": 9092,
-  "web_port": 8088
+  "web_port": 8088,
+  "web_auth_token": "",
+  "web_allowed_hosts": [],
+  "hat_flight_gpio": 4,
+  "hat_pwrkey_gpio": 6,
+  "post_call_pcm_reset": true,
+  "auto_volte_mbn": true
 }

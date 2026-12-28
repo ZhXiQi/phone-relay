@@ -5,7 +5,7 @@
 
 ## 功能特性
 
-- **实时语音接听与拨打**：通过 Asterisk PJSIP + AudioSocket 桥接 SIM7600 USB PCM（`/dev/ttyUSB4`）与手机/电脑端 Linphone，支持双向 8kHz PCM 实时通话。
+- **实时语音接听与拨打（含 DTMF 按键）**：通过 Asterisk PJSIP + `chan_audiosocket` 通道驱动桥接 SIM7600 USB PCM（`/dev/ttyUSB4`）与手机/电脑端 Linphone，支持双向 8kHz PCM 实时通话及 `RFC 4733` -> `AT+VTS` 语音菜单按键透传；支持开机按 IMSI 自动匹配移动/联通/电信 VoLTE 配置文件。
 - **iOS 原生 PushKit + CallKit 零漏接支持（可选公网 VPS 中转）**：
   - 保留原有局域网 / Tailscale 直连 Linphone（`local` 模式）零改动；
   - 新增公网 IPv4 VPS 中继支持（`vps` / `both` 模式）：树莓派通过现有 Tailscale / WireGuard 主动向 VPS Asterisk 注册（无需家宽公网 IP 或端口映射），iOS 端使用 **Groundwire / Acrobits Softphone / Bria** 连 VPS 即可锁屏原生全屏振铃，并支持一键热切换 `local` / `vps` / `both`（VPS 离线时 `both` 模式自动回退本地唤醒），详见 [vps/README.md](vps/README.md)。
@@ -24,14 +24,26 @@
 
 ```text
 .
-├── relay.py                 # 宿主机核心：SIM7600 AT/PDU 控制、AudioSocket 语音桥接、Web 面板与通知
-├── config.example.json      # 配置文件模板（复制为 lark_config.json / config.json 使用）
+├── relay.py                 # 宿主机入口（兼容原 /opt/phone-relay/relay.py 启动方式）
+├── phone_relay/             # 模块化核心包（纯 Python 标准库，零第三方依赖）
+│   ├── config.py            # 配置/历史原子持久化、运行时端口、归属地与骚扰拦截
+│   ├── pdu.py               # GSM-7 / UCS-2 编解码与 UDH 多段长短信拆包
+│   ├── notify.py            # 纯 urllib.request Lark / Telegram 通知客户端（含 Token 自动刷新）
+│   ├── modem.py             # SIM7600 AT 串口控制、热重连、HAT 飞行模式自愈与振铃路由
+│   ├── audio_bridge.py      # AudioSocket <-> /dev/ttyUSB4 双向 PCM 桥接与防卡死看门狗
+│   └── web.py               # 双栈 Web 管理面板与控制 API（支持可选鉴权与回环隔离）
+├── config.example.json      # 配置文件模板（复制为 lark_config.json 使用）
 ├── lark-bridge/             # Lark/飞书长连接指令监听服务（Node.js WSClient）
 │   ├── index.mjs
 │   └── package.json
-└── asterisk/                # Asterisk SIP 与拨号计划配置
-    ├── extensions.conf
-    └── pjsip.conf.example
+├── asterisk/                # Asterisk SIP 与拨号计划配置
+│   ├── extensions.conf
+│   └── pjsip.conf.example
+├── deploy/                  # OpenWrt init.d 与 systemd 守护服务模板
+│   ├── openwrt-phone-relay.init
+│   └── lark-bridge.service
+├── tests/                   # 单元测试（兼容标准 unittest 与精简 OpenWrt Python）
+│   └── test_phone_relay.py
 └── vps/                     # 可选：公网 IPv4 VPS 中转部署包（PushKit/CallKit）
     ├── README.md
     ├── setup-vps.sh
@@ -43,15 +55,21 @@
 
 ## 快速部署
 
-1. 复制 `config.example.json` 为 `/opt/phone-relay/lark_config.json`（权限 `0600`），填入你的 Lark/Telegram 凭证。
-2. 参考 `asterisk/` 配置 Asterisk（`/etc/asterisk/pjsip.conf` 与 `extensions.conf`）。
-3. 启动主服务：`python3 -u /opt/phone-relay/relay.py`。
-4. 启动 Lark 长连接桥接：
+1. 复制 `config.example.json` 为 `/opt/phone-relay/lark_config.json`（权限 `0600`），填入你的 Lark/Telegram 凭证：
+   - **安全建议**：Web 服务内置了 `Host` 白名单（防 DNS 重绑定）与 JSON `Content-Type` / `Origin` 校验（防浏览器 CSRF）；若通过自定义域名访问面板，可将该域名加入 `web_allowed_hosts`，存在公网 IPv6 或不可信局域网时强烈建议配置 `web_auth_token` 开启面板与 API 鉴权。
+   - **端口与干线联动提示**：若修改了 `audiosocket_port`（默认 `9092`）、`web_port`（默认 `8088`）或 `vps_trunk_name`（默认 `vps-trunk`），需同步修改 `/etc/asterisk/extensions.conf` 中对应的本地端口与干线名。
+   - **HAT 飞行模式引脚**：树莓派 40 针直插 SIM7600 HAT 默认使用 `hat_flight_gpio: 4` 自动拉低解除飞行模式；若使用纯 USB 模块或 GPIO4 接了 1-Wire 传感器，将其设为 `null`（并在 init 脚本设 `HAT_FLIGHT_GPIO=""`）即可禁用。
+2. 拷贝 `relay.py` 与整个 `phone_relay/` 目录至 `/opt/phone-relay/`；OpenWrt/树莓派可直接使用 [deploy/openwrt-phone-relay.init](deploy/openwrt-phone-relay.init) 作为开机自启服务。
+3. 参考 `asterisk/` 配置 Asterisk（`/etc/asterisk/pjsip.conf` 与 `extensions.conf`）。
+4. 启动主服务：`python3 -u /opt/phone-relay/relay.py`。
+5. 启动 Lark 长连接桥接（可参考 [deploy/lark-bridge.service](deploy/lark-bridge.service)）：
    ```bash
    cd lark-bridge && npm install
    LARK_APP_ID=xxx LARK_APP_SECRET=xxx node index.mjs
    ```
-5. 在 Lark 私聊机器人发送 `/status` 即可自动绑定管理员 `open_id`。
+6. 在 Lark 私聊机器人发送 `/status` 即可自动绑定管理员 `open_id`（`/api/lark_auth` 仅允许本机回环调用）。
+
+> **关于 `both` 双路同振模式的已知说明**：当 VPS 中继在线时，`both` 模式会保持 60 秒连续呼叫以保护 iOS PushKit/CallKit 唤醒窗口不被中途打断——此时若本地直连的 `1001` 原本处于前台在线会同步响铃，但若来电后才从后台打开本地 Linphone，系统不会中途挂断重拨（以免把正在响铃的 iPhone CallKit 掐断）；当 VPS 中继离线时，`both` 模式会自动无缝回退到本地 1 秒重试唤醒循环。
 
 ## 使用说明
 

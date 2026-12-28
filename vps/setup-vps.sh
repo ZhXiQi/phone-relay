@@ -48,26 +48,64 @@ done
 
 if [ ! -f /etc/asterisk/pjsip.conf ] || grep -q "CHANGE_ME_" /etc/asterisk/pjsip.conf 2>/dev/null; then
   cp "${SCRIPT_DIR}/asterisk/pjsip.conf.example" /etc/asterisk/pjsip.conf
+  if [ "$ALLOW_UDP_5060" = "yes" ]; then
+    sed -i -E '/^;\[transport-udp\]/,/^;local_net=192\.168\.0\.0\/16/ s/^;//' /etc/asterisk/pjsip.conf
+    echo "ALLOW_UDP_5060=yes: 已自动取消 /etc/asterisk/pjsip.conf 中 [transport-udp] 的注释"
+  fi
   chown root:asterisk /etc/asterisk/pjsip.conf
   chmod 640 /etc/asterisk/pjsip.conf
   echo "已复制 /etc/asterisk/pjsip.conf（请务必替换其中的 CHANGE_ME_* 占位符后再启动）"
 else
   cp "${SCRIPT_DIR}/asterisk/pjsip.conf.example" "/etc/asterisk/pjsip.conf.example.${TS}"
   echo "检测到已有 /etc/asterisk/pjsip.conf，未覆盖，已将新模板保存为 /etc/asterisk/pjsip.conf.example.${TS}"
+  if [ "$ALLOW_UDP_5060" = "yes" ] && ! grep -qE '^\s*\[transport-udp\]' /etc/asterisk/pjsip.conf; then
+    echo "提示：ALLOW_UDP_5060=yes，请检查 /etc/asterisk/pjsip.conf 中是否已启用 [transport-udp]"
+  fi
 fi
 
-cp "${SCRIPT_DIR}/asterisk/extensions.conf" /etc/asterisk/extensions.conf
-cp "${SCRIPT_DIR}/asterisk/rtp.conf" /etc/asterisk/rtp.conf
+if [ -f /etc/asterisk/extensions.conf ] && grep -q '^\[from-pi\]' /etc/asterisk/extensions.conf 2>/dev/null && [ "${FORCE_OVERWRITE:-no}" != "yes" ]; then
+  cp "${SCRIPT_DIR}/asterisk/extensions.conf" "/etc/asterisk/extensions.conf.example.${TS}"
+  echo "检测到已有自定义 /etc/asterisk/extensions.conf，未覆盖，新模板已保存为 /etc/asterisk/extensions.conf.example.${TS}（如需强制覆盖请设 FORCE_OVERWRITE=yes）"
+else
+  cp "${SCRIPT_DIR}/asterisk/extensions.conf" /etc/asterisk/extensions.conf
+fi
+if [ -f /etc/asterisk/rtp.conf ] && grep -q '^rtpstart=10000' /etc/asterisk/rtp.conf 2>/dev/null && [ "${FORCE_OVERWRITE:-no}" != "yes" ]; then
+  true
+else
+  cp "${SCRIPT_DIR}/asterisk/rtp.conf" /etc/asterisk/rtp.conf
+fi
 chown root:asterisk /etc/asterisk/extensions.conf /etc/asterisk/rtp.conf
 chmod 644 /etc/asterisk/extensions.conf /etc/asterisk/rtp.conf
 
-echo "[4/5] 配置 fail2ban 防 SIP 暴力扫描..."
-cat > /etc/fail2ban/jail.d/asterisk-phone-relay.conf <<'EOF'
+echo "[4/5] 启用 Asterisk security 日志并配置 fail2ban 防 SIP 暴力扫描..."
+ASTERISK_LOG="/var/log/asterisk/messages"
+if [ -f /etc/asterisk/logger.conf ]; then
+  if [ ! -f /etc/asterisk/logger.conf.orig ]; then
+    cp -a /etc/asterisk/logger.conf /etc/asterisk/logger.conf.orig
+  fi
+  if grep -qE '^\s*messages\.log\s*=>' /etc/asterisk/logger.conf; then
+    ASTERISK_LOG="/var/log/asterisk/messages.log"
+    if ! grep -qE '^\s*messages\.log\s*=>.*security' /etc/asterisk/logger.conf; then
+      sed -i -E 's|^(\s*messages\.log\s*=>\s*.*)$|\1,security|' /etc/asterisk/logger.conf
+    fi
+  elif grep -qE '^\s*messages\s*=>' /etc/asterisk/logger.conf; then
+    if ! grep -qE '^\s*messages\s*=>.*security' /etc/asterisk/logger.conf; then
+      sed -i -E 's|^(\s*messages\s*=>\s*.*)$|\1,security|' /etc/asterisk/logger.conf
+    fi
+  else
+    printf '\n[logfiles]\nmessages => notice,warning,error,security\n' >> /etc/asterisk/logger.conf
+  fi
+fi
+touch "$ASTERISK_LOG"
+chown asterisk:asterisk "$ASTERISK_LOG" || true
+asterisk -rx "logger reload" >/dev/null 2>&1 || true
+cat > /etc/fail2ban/jail.d/asterisk-phone-relay.conf <<EOF
 [asterisk]
 enabled = true
+backend = auto
 filter = asterisk
 port = 5060,5061
-logpath = /var/log/asterisk/messages
+logpath = ${ASTERISK_LOG}
 maxretry = 5
 findtime = 600
 bantime = 86400
@@ -102,6 +140,7 @@ echo "初始化完成！请继续执行以下步骤："
 echo "1. 编辑 /etc/asterisk/pjsip.conf，替换以下占位符："
 echo "   - CHANGE_ME_VPS_PUBLIC_IP"
 echo "   - CHANGE_ME_CLIENT_STRONG_PASSWORD"
+echo "   - CHANGE_ME_CLIENT2_STRONG_PASSWORD"
 echo "   - CHANGE_ME_TRUNK_STRONG_PASSWORD"
 echo "2. 如尚未启用 UFW，确认 SSH 端口无误后执行: ufw enable"
 echo "3. 重启 Asterisk 并验证："
