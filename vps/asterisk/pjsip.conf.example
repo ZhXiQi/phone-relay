@@ -50,9 +50,9 @@ local_net=192.168.0.0/16
 type=endpoint
 context=from-client
 disallow=all
-allow=opus
 allow=ulaw
 allow=alaw
+allow=opus
 allow=g722
 allow=gsm
 auth=1001-auth
@@ -65,6 +65,9 @@ send_pai=yes
 send_rpid=yes
 trust_id_outbound=yes
 timers=no
+rtp_keepalive=5
+rtp_timeout=45
+rtp_timeout_hold=300
 ; 如需开启 SRTP 媒体加密（Groundwire/Acrobits 支持），取消下行注释：
 ; media_encryption=sdes
 
@@ -92,9 +95,9 @@ maximum_expiration=7200
 type=endpoint
 context=from-client
 disallow=all
-allow=opus
 allow=ulaw
 allow=alaw
+allow=opus
 allow=g722
 allow=gsm
 auth=1002-auth
@@ -107,6 +110,9 @@ send_pai=yes
 send_rpid=yes
 trust_id_outbound=yes
 timers=no
+rtp_keepalive=5
+rtp_timeout=45
+rtp_timeout_hold=300
 
 [1002-auth]
 type=auth

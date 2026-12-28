@@ -21,6 +21,17 @@ _AUDIOSOCKET_RINGBACK_PKT = struct.pack("!BH", 0x10, 320) + struct.pack(
 _AUDIOSOCKET_SILENCE_PKT = struct.pack("!BH", 0x10, 320) + (b"\x00" * 320)
 
 
+def _pcm_peak(buf):
+    """Return max absolute 16-bit signed LE sample amplitude in a PCM byte buffer."""
+    usable = len(buf) & ~1
+    if usable <= 0:
+        return 0
+    mv = memoryview(buf[:usable]).cast("h")
+    lo = min(mv)
+    hi = max(mv)
+    return max(-lo, hi)
+
+
 def _send_all_nb(sock, data, timeout=0.08):
     view = memoryview(data)
     sent = 0
@@ -96,6 +107,19 @@ def audiosocket_bridge(conn, modem: ModemController):
     pcm_fd = None
     rx_bytes = 0
     tx_bytes = 0
+    rx_peak = 0
+    tx_peak = 0
+    rx_nonzero = 0
+    tx_nonzero = 0
+    first_nz_rx_logged = False
+    first_nz_tx_logged = False
+    tx_zero_streak = 0
+    tx_max_zero_frames = 0
+    tx_max_read_gap_ms = 0
+    rx_max_gap_ms = 0
+    bridge_start_ts = 0.0
+    last_pcm_read_ts = 0.0
+    last_rx_frame_ts = 0.0
     started_call = False
     try:
         conn.settimeout(5.0)
@@ -192,6 +216,11 @@ def audiosocket_bridge(conn, modem: ModemController):
                         uplink_buf.clear()
                         downlink_buf.clear()
                         pcm_tx_rem.clear()
+                        now_open = time.monotonic()
+                        if bridge_start_ts <= 0.0:
+                            bridge_start_ts = now_open
+                        last_pcm_read_ts = now_open
+                        last_rx_frame_ts = now_open
                         print("AudioSocket opened PCM_PORT after CPCMREG=1 OK", flush=True)
                     except OSError as e:
                         print(f"AudioSocket open {modem.pcm_port} failed: {e}", flush=True)
@@ -238,6 +267,26 @@ def audiosocket_bridge(conn, modem: ModemController):
                             dtmf_ch = frame[:1].decode("ascii", errors="ignore")
                             modem.enqueue_dtmf(dtmf_ch)
                         elif t == 0x10 and frame:
+                            now_rx = time.monotonic()
+                            if pcm_fd is not None and last_rx_frame_ts > 0.0:
+                                gap_rx = now_rx - last_rx_frame_ts
+                                gap_rx_ms = int(gap_rx * 1000)
+                                if gap_rx_ms > rx_max_gap_ms:
+                                    rx_max_gap_ms = gap_rx_ms
+                                if gap_rx >= 0.25:
+                                    print(
+                                        f"AudioSocket rx gap from Asterisk: {gap_rx:.2f}s @ t+{now_rx - bridge_start_ts:.1f}s",
+                                        flush=True,
+                                    )
+                            last_rx_frame_ts = now_rx
+                            pk = _pcm_peak(frame)
+                            if pk > rx_peak:
+                                rx_peak = pk
+                            if pk > 0:
+                                rx_nonzero += 1
+                                if not first_nz_rx_logged:
+                                    first_nz_rx_logged = True
+                                    print(f"AudioSocket first non-zero rx pcm: peak={pk}", flush=True)
                             if pcm_fd is not None:
                                 uplink_buf.extend(frame)
                                 # Cap uplink buffer at 640 bytes (40ms) to keep latency low
@@ -253,15 +302,48 @@ def audiosocket_bridge(conn, modem: ModemController):
                     except OSError:
                         break
                     if audio:
+                        now_tx = time.monotonic()
+                        if last_pcm_read_ts > 0.0:
+                            gap_tx = now_tx - last_pcm_read_ts
+                            gap_tx_ms = int(gap_tx * 1000)
+                            if gap_tx_ms > tx_max_read_gap_ms:
+                                tx_max_read_gap_ms = gap_tx_ms
+                            if gap_tx >= 0.15:
+                                print(
+                                    f"AudioSocket USB PCM read stall: {gap_tx:.2f}s @ t+{now_tx - bridge_start_ts:.1f}s",
+                                    flush=True,
+                                )
+                        last_pcm_read_ts = now_tx
                         if tx_bytes == 0:
                             print("AudioSocket first tx pcm:", len(audio), flush=True)
                         tx_bytes += len(audio)
+                        pk = _pcm_peak(audio)
+                        if pk > tx_peak:
+                            tx_peak = pk
+                        if pk > 0:
+                            tx_nonzero += 1
+                            if not first_nz_tx_logged:
+                                first_nz_tx_logged = True
+                                print(f"AudioSocket first non-zero tx pcm: peak={pk}", flush=True)
                         # Send strict 320-byte (20ms) slin16 frames to Asterisk AudioSocket
                         downlink_buf.extend(audio)
                         send_ok = True
                         while len(downlink_buf) >= 320:
                             chunk320 = bytes(downlink_buf[:320])
                             del downlink_buf[:320]
+                            fpk = _pcm_peak(chunk320)
+                            if fpk == 0:
+                                tx_zero_streak += 1
+                                if tx_zero_streak > tx_max_zero_frames:
+                                    tx_max_zero_frames = tx_zero_streak
+                            else:
+                                if tx_zero_streak >= 25:
+                                    print(
+                                        f"AudioSocket SIM7600 tx silence gap: {tx_zero_streak * 0.02:.2f}s "
+                                        f"@ t+{now_tx - bridge_start_ts:.1f}s",
+                                        flush=True,
+                                    )
+                                tx_zero_streak = 0
                             if not _send_all_nb(conn, struct.pack("!BH", 0x10, 320) + chunk320, timeout=0.08):
                                 send_ok = False
                                 break
@@ -283,7 +365,13 @@ def audiosocket_bridge(conn, modem: ModemController):
                             break
         finally:
             if started_call:
-                print(f"AudioSocket bridge closed: rx_bytes={rx_bytes}, tx_bytes={tx_bytes}", flush=True)
+                print(
+                    f"AudioSocket bridge closed: rx_bytes={rx_bytes}, tx_bytes={tx_bytes}, "
+                    f"rx_peak={rx_peak}, tx_peak={tx_peak}, rx_nz={rx_nonzero}, tx_nz={tx_nonzero}, "
+                    f"tx_max_gap_ms={tx_max_read_gap_ms}, rx_max_gap_ms={rx_max_gap_ms}, "
+                    f"tx_max_zero_ms={tx_max_zero_frames * 20}",
+                    flush=True,
+                )
                 modem._call_gen += 1
                 modem.pcm_ready.clear()
                 if modem.call_state == "active":

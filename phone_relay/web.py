@@ -35,11 +35,11 @@ WEB_HTML = """<!doctype html>
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); padding:16px; }
   .wrap { max-width:920px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 14px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
   .label { font-size:12px; color:var(--muted); margin-bottom:6px; }
   .val { font-size:16px; font-weight:600; word-break:break-all; }
-  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .muted { color:var(--muted); }
   .panels { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:16px; }
   input,textarea,button { width:100%; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:var(--text); padding:10px; font-size:14px; margin-top:8px; }
   textarea { min-height:74px; resize:vertical; }
@@ -90,7 +90,7 @@ WEB_HTML = """<!doctype html>
   <div class="grid">
     <div class="card"><div class="label">运营商 / 网络</div><div class="val" id="cops">-</div></div>
     <div class="card"><div class="label">4G 信号 (CSQ)</div><div class="val" id="csq">-</div></div>
-    <div class="card"><div class="label">Linphone (SIP 1001)</div><div class="val" id="sip">-</div></div>
+    <div class="card"><div class="label">本地直连 (SIP 1001)</div><div class="val" id="sip">-</div></div>
     <div class="card"><div class="label">VPS 中继 (PushKit)</div><div class="val" id="vps">-</div></div>
     <div class="card"><div class="label">当前通话状态</div><div class="val" id="call">-</div></div>
   </div>
@@ -142,17 +142,23 @@ async function apiJson(url, opts){
 async function loadStatus(){
   const d = await apiJson('/api/status'); if(!d || d.error) return;
   const copsEl = document.getElementById('cops');
-  const pcmWarn = d.pcm_resetting ? ' (语音通道刷新中...)' : (d.pcm_8k_ok === false ? ' ⚠️(PCM16k需复位)' : '');
+  const pcmWarn = d.pcm_resetting ? (d.modem_online ? ' (语音通道刷新中...)' : '') : (d.pcm_8k_ok === false ? ' ⚠️(PCM16k需复位)' : '');
   copsEl.textContent = (d.operator || '未知') + pcmWarn;
   copsEl.className = 'val ' + (d.pcm_resetting ? 'warn' : ((d.modem_online === false || d.pcm_8k_ok === false) ? 'err' : ''));
   document.getElementById('csq').textContent = d.csq || '-';
   const sipEl = document.getElementById('sip');
-  sipEl.textContent = d.sip_online ? '在线 (可用)' : '离线 (未注册)';
-  sipEl.className = 'val ' + (d.sip_online ? 'ok' : 'warn');
+  if(d.sip_online){ sipEl.textContent = '在线 (可用)'; sipEl.className = 'val ok'; }
+  else if(d.sip_mode === 'vps'){ sipEl.textContent = '未启用 (仅走 VPS)'; sipEl.className = 'val muted'; }
+  else if(d.sip_mode === 'both' && d.vps_trunk_online){ sipEl.textContent = '未连接 (已走 VPS)'; sipEl.className = 'val muted'; }
+  else { sipEl.textContent = '离线 (未注册)'; sipEl.className = 'val warn'; }
   const vpsEl = document.getElementById('vps');
-  if(d.vps_trunk_online){ vpsEl.textContent = '在线 (PushKit)'; vpsEl.className = 'val ok'; }
-  else if(d.vps_trunk_configured){ vpsEl.textContent = '离线 (未注册)'; vpsEl.className = 'val err'; }
-  else { vpsEl.textContent = '未配置'; vpsEl.className = 'val'; }
+  if(d.vps_trunk_online){
+    const rtt = d.vps_trunk_rtt_ms != null ? (' · ' + Math.round(d.vps_trunk_rtt_ms) + 'ms') : '';
+    vpsEl.textContent = '在线 (PushKit' + rtt + ')';
+    vpsEl.className = 'val ok';
+  }
+  else if(d.vps_trunk_configured){ vpsEl.textContent = '离线 (未注册)'; vpsEl.className = 'val ' + (d.sip_mode === 'local' ? 'muted' : 'err'); }
+  else { vpsEl.textContent = '未配置'; vpsEl.className = 'val muted'; }
   const map = {idle:'空闲', ringing:'振铃中...', active:'通话中'};
   document.getElementById('call').textContent = map[d.call_state] || d.call_state;
   if(d.notify_channel) document.getElementById('channelSel').value = d.notify_channel;
@@ -365,6 +371,7 @@ def get_status_snapshot(modem: ModemController):
         "vps_trunk_name": vps_st["trunk"],
         "vps_trunk_configured": vps_st["configured"],
         "vps_trunk_online": vps_st["available"],
+        "vps_trunk_rtt_ms": vps_st.get("rtt_ms"),
         "call_state": modem.call_state,
         "notify_channel": (cfg.get("notify_channel") or "both").lower(),
         "lark_urgent_call": bool(cfg.get("lark_urgent_call", True)),

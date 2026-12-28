@@ -248,13 +248,16 @@ const eventDispatcher = new Lark.EventDispatcher({}).register({
       if (/^\/status$/i.test(text)) {
         const d = await relayFetch('/api/status');
         const map = { idle: '空闲', ringing: '振铃中...', active: '通话中' };
-        const vpsTxt = d.vps_trunk_online ? '在线 (PushKit)' : (d.vps_trunk_configured ? '离线' : '未配置');
+        const sipMode = d.sip_mode || 'local';
+        const rttTxt = d.vps_trunk_rtt_ms != null ? ` · ${Math.round(d.vps_trunk_rtt_ms)}ms` : '';
+        const vpsTxt = d.vps_trunk_online ? `在线 (PushKit${rttTxt})` : (d.vps_trunk_configured ? '离线' : '未配置');
+        const sipTxt = d.sip_online ? '在线' : (sipMode === 'vps' ? '未启用 (仅走 VPS)' : (sipMode === 'both' && d.vps_trunk_online ? '未连接 (已走 VPS)' : '离线'));
         const pcmWarn = d.pcm_8k_ok === false ? ' ⚠️(PCM锁在16kHz)' : '';
-        const modemTxt = d.modem_online === false ? '离线 ⚠️' : ((d.operator || '未知') + pcmWarn);
+        const modemTxt = d.pcm_resetting ? '正在刷新语音通道（约35秒自动恢复） 🔄' : (d.modem_online === false ? '离线 ⚠️' : ((d.operator || '未知') + pcmWarn));
         await replyText(
           msg.message_id,
           msg.chat_id,
-          `📡 运营商：${modemTxt}\n📶 信号：${d.csq || '-'}\n📞 Linphone：${d.sip_online ? '在线' : '离线'}\n☁️ VPS 中继：${vpsTxt}\n🔀 SIP 路由：${d.sip_mode || 'local'}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 1} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
+          `📡 运营商：${modemTxt}\n📶 信号：${d.csq || '-'}\n📞 本地 SIP (1001)：${sipTxt}\n☁️ VPS 中继：${vpsTxt}\n🔀 SIP 路由：${sipMode}\n☎️ 通话状态：${map[d.call_state] || d.call_state}\n🔔 通知渠道：${d.notify_channel || 'lark'}\n⚡ 来电加急：${d.lark_urgent_call !== false ? '开启' : '关闭'}\n🔁 重试间隔：${d.ring_retry_sec ?? 1} 秒\n🛡️ 骚扰拦截：${d.spam_block_enabled !== false ? '开启' : '关闭'}（黑名单 ${(d.blocked_numbers || []).length} 条）`
         );
         return;
       }

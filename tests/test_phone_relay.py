@@ -363,7 +363,11 @@ def test_modem_offline_guards_and_status_cache():
         assert m_wd.pcm_resetting is True
         ok_rst, err_rst, _ = m_wd.originate_callback("10086")
         assert ok_rst is False and "重置语音通道" in err_rst
+        m_wd.modem_online = False
+        assert "刷新语音通道" in m_wd.get_modem_status_cached()[1]
+        assert "供电" not in m_wd.get_modem_status_cached()[1]
         m_wd.pcm_resetting = False
+        assert "供电" in m_wd.get_modem_status_cached()[1]
     finally:
         modem.os.path.exists = orig_exists
 
@@ -442,6 +446,9 @@ def test_modem_offline_guards_and_status_cache():
 
 
 def test_audio_bridge_framing_and_helpers():
+    assert audio_bridge._pcm_peak(b"") == 0
+    assert audio_bridge._pcm_peak(b"\x00" * 320) == 0
+    assert audio_bridge._pcm_peak(struct.pack("<2hB", 123, -32768, 0xFF)) == 32768
     assert len(audio_bridge._AUDIOSOCKET_RINGBACK_PKT) == 323
     assert len(audio_bridge._AUDIOSOCKET_SILENCE_PKT) == 323
     ftype, flen = struct.unpack("!BH", audio_bridge._AUDIOSOCKET_RINGBACK_PKT[:3])

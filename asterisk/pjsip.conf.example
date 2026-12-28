@@ -24,6 +24,9 @@ rtp_symmetric=yes
 force_rport=yes
 rewrite_contact=yes
 timers=no
+rtp_keepalive=5
+rtp_timeout=45
+rtp_timeout_hold=300
 
 [1001]
 type=auth

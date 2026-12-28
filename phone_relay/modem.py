@@ -212,7 +212,7 @@ class ModemController:
             subprocess.run(["/usr/bin/pinctrl", "set", str(pwrkey_pin), "op", "dh"], timeout=2.0, check=False)
             time.sleep(3.2)
             subprocess.run(["/usr/bin/pinctrl", "set", str(pwrkey_pin), "op", "dl"], timeout=2.0, check=False)
-            for _ in range(44):
+            for _ in range(60):
                 time.sleep(0.5)
                 if not os.path.exists(self.at_port):
                     break
@@ -330,6 +330,7 @@ class ModemController:
         if not self.modem_online or cfun.get("status") == "MODEM_OFFLINE":
             return
         cfun_txt = " ".join(cfun.get("lines", []))
+        cfun_enabled = False
         if cfun.get("status") == "OK" and cfun_txt and "+CFUN: 1" not in cfun_txt:
             print(f"init AT+CFUN? => {cfun_txt}, enabling RF...", flush=True)
             r_cfun = self.send_at("AT+CFUN=1", timeout=5.0)
@@ -346,6 +347,7 @@ class ModemController:
                 except Exception as e:
                     print(f"pinctrl GPIO{hat_gpio_pin} error: {e}", flush=True)
             print(f"init AT+CFUN=1: {r_cfun.get('status')}", flush=True)
+            cfun_enabled = True
 
         # Wait up to 6s for SIM card readiness after cold boot so CMGF/CNMI/IMS do not fail with SIM busy
         for _ in range(6):
@@ -365,6 +367,14 @@ class ModemController:
             res = self.send_at(cmd)
             if res.get("status") == "MODEM_OFFLINE":
                 return
+            if cmd == "AT+CPCMFRM=0" and res.get("status") != "OK":
+                # Audio DSP can take ~1-2s after CFUN=1 / cold boot before accepting CPCMFRM=0
+                time.sleep(1.5 if cfun_enabled else 0.6)
+                if not self.modem_online:
+                    return
+                res = self.send_at(cmd)
+                if res.get("status") == "MODEM_OFFLINE":
+                    return
             print(f"init {cmd}: {res.get('status')}", flush=True)
             if cmd == "AT+CPCMFRM=0":
                 if res.get("status") == "OK":
@@ -397,6 +407,15 @@ class ModemController:
             self._check_volte_ims_status(wait_secs=16.0 if self.pcm_resetting else 0.0)
         finally:
             self.pcm_resetting = False
+
+        # Log read-only audio path/gain/mute state after IMS/DSP settles
+        audio_diag = []
+        for qcmd in ("AT+CSDVC?", "AT+CLVL?", "AT+CMUT?"):
+            qres = self.send_at(qcmd, timeout=2.0)
+            if qres.get("status") == "MODEM_OFFLINE":
+                return
+            audio_diag.append(f"{qcmd[:-1]}={' '.join(qres.get('lines', [])) or qres.get('status')}")
+        print("init audio state:", ", ".join(audio_diag), flush=True)
         threading.Thread(target=self.flush_stored_sms, daemon=True).start()
 
     def send_at(self, cmd, timeout=3.0):
@@ -475,6 +494,8 @@ class ModemController:
 
     def get_modem_status_cached(self, max_age=12.0):
         if not self.modem_online:
+            if self.pcm_resetting:
+                return "-", "正在刷新语音通道（约 35 秒自动恢复）"
             return "-", "SIM7600 离线 (请检查USB线/供电)"
         now_st = time.monotonic()
         if self.call_state == "idle" and (self._status_ts == 0.0 or (now_st - self._status_ts) >= max_age):
@@ -760,7 +781,7 @@ class ModemController:
 
     def _get_vps_trunk_state(self):
         trunk = get_vps_trunk_name()
-        state = {"trunk": trunk, "configured": False, "registered": False, "available": False, "status": "unconfigured"}
+        state = {"trunk": trunk, "configured": False, "registered": False, "available": False, "rtt_ms": None, "status": "unconfigured"}
         try:
             ep_out = subprocess.check_output(
                 ["asterisk", "-rx", f"pjsip show endpoint {trunk}"],
@@ -773,6 +794,9 @@ class ModemController:
             for line in ep_out.splitlines():
                 if "Contact:" in line and "Avail" in line and "Unavail" not in line:
                     contact_avail = True
+                    m_rtt = re.search(r"Avail\s+(\d+(?:\.\d+)?)", line)
+                    if m_rtt:
+                        state["rtt_ms"] = round(float(m_rtt.group(1)), 1)
                     break
         except Exception:
             return state
